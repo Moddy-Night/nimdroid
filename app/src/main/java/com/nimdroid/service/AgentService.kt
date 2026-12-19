@@ -93,14 +93,21 @@ class AgentService : Service() {
 
             ACTION_START -> {
                 if (stopping) return START_NOT_STICKY
+                // Promote to a foreground service of type mediaProjection BEFORE any
+                // call to getMediaProjection(). Android 14+ requires this order.
                 startForegroundNow("Starting session")
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data = intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 if (data == null) {
+                    showToast("No screen capture permission result")
                     stopSession("No screen capture permission")
                     return START_NOT_STICKY
                 }
-                begin(resultCode, data)
+                // Give the system a moment to register the foreground service before
+                // getMediaProjection() checks hasRunningForegroundService().
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!stopping) begin(resultCode, data)
+                }, 200)
                 return START_NOT_STICKY
             }
         }
@@ -108,6 +115,7 @@ class AgentService : Service() {
     }
 
     private fun begin(resultCode: Int, data: Intent) {
+        if (stopping) return
         AgentBus.reset()
         if (SettingsStore(this).apiKey.isBlank()) {
             stopSession("No NVIDIA API key")
@@ -127,10 +135,13 @@ class AgentService : Service() {
         projection = try {
             projectionManager.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            AgentBus.addLog("Projection error: ${e.message}")
+            AgentBus.addLog("Projection error: ${e.message?.take(120)}")
+            showToast("Screen capture failed: ${e.message?.take(80) ?: "unknown error"}")
             null
         }
         if (projection == null) {
+            showToast("Screen capture was not allowed. Tap START to try again.")
+            AgentBus.addLog("Screen capture was refused")
             stopSession("Screen capture was refused")
             return
         }
@@ -169,124 +180,6 @@ class AgentService : Service() {
             runAgent()
         }
         AgentBus.addLog("Session started")
-    }
-
-    private suspend fun runAgent() {
-        val store = SettingsStore(this)
-        val asr = RivaAsrClient(store.apiKey, store.asrFunctionId, store.asrHost, store.language)
-        val chat = NimChatClient(store.apiKey, store.visionModel)
-        val history = mutableListOf<String>()
-        var actions = 0
-        var consecutiveErrors = 0
-
-        try {
-            while (currentCoroutineContext().isActive) {
-                AgentBus.state.value = AgentState.LISTENING
-                val pcm = try {
-                    withTimeoutOrNull(120_000) { audio?.nextUtterance() }
-                } catch (_: Exception) {
-                    break
-                } ?: continue
-
-                AgentBus.state.value = AgentState.TRANSCRIBING
-                val transcript = try {
-                    asr.transcribe(pcm)
-                } catch (e: Exception) {
-                    AgentBus.addLog("ASR error: ${e.message?.take(100)}")
-                    consecutiveErrors++
-                    if (consecutiveErrors >= 3) break
-                    delay(500)
-                    continue
-                }
-                if (transcript.isBlank()) continue
-                consecutiveErrors = 0
-                AgentBus.transcript.value = transcript
-                AgentBus.addLog("Heard: ${transcript.take(80)}")
-
-                if (needsConfirmation(transcript)) {
-                    speaker?.speak("This step can change or delete something. Say yes to continue.")
-                    val confirmPcm = withTimeoutOrNull(20_000) { audio?.nextUtterance() } ?: continue
-                    val confirmText = try {
-                        asr.transcribe(confirmPcm)
-                    } catch (_: Exception) {
-                        ""
-                    }
-                    if (!isYes(confirmText)) {
-                        speaker?.speak("Cancelled.")
-                        AgentBus.addLog("Action cancelled by user")
-                        continue
-                    }
-                }
-
-                val frame = capture?.awaitFrame(1200)
-                if (frame == null) {
-                    AgentBus.addLog("No screen frame")
-                    delay(400)
-                    continue
-                }
-
-                AgentBus.state.value = AgentState.THINKING
-                val action = chat.decide(
-                    transcript = transcript,
-                    frame = frame,
-                    uiTree = NimAccessibilityService.instance?.screenSummary().orEmpty(),
-                    appPackage = NimAccessibilityService.instance?.currentPackage().orEmpty(),
-                    language = store.language,
-                    history = history.toList()
-                )
-                if (action == null) {
-                    consecutiveErrors++
-                    if (consecutiveErrors >= 3) break
-                    delay(300)
-                    continue
-                }
-                consecutiveErrors = 0
-                AgentBus.lastAction.value = action.describe()
-
-                if (action.type == "done") {
-                    if (action.say.isNotBlank()) {
-                        AgentBus.state.value = AgentState.SPEAKING
-                        speaker?.speak(action.say)
-                    }
-                    history.add("assistant: ${action.say}")
-                    continue
-                }
-                if (action.type == "wait") {
-                    delay(action.ms.coerceIn(200, 4000).toLong())
-                    continue
-                }
-                if (action.type == "speak") {
-                    speaker?.speak(action.say)
-                    continue
-                }
-
-                AgentBus.state.value = AgentState.ACTING
-                val ok = try {
-                    NimAccessibilityService.instance?.execute(action) ?: false
-                } catch (e: Exception) {
-                    AgentBus.addLog("Action error: ${e.message?.take(80)}")
-                    false
-                }
-                AgentBus.addLog(if (ok) "Did: ${action.describe()}" else "Failed: ${action.describe()}")
-
-                actions++
-                delay(350)
-
-                if (action.say.isNotBlank()) {
-                    AgentBus.state.value = AgentState.SPEAKING
-                    speaker?.speak(action.say)
-                }
-                history.add("user: ${transcript.take(100)} -> ${action.describe()}")
-
-                if (actions >= MAX_ACTIONS) {
-                    stopSession("Action limit reached (30)")
-                    return
-                }
-            }
-            if (!stopping) stopSession("Agent loop ended")
-        } finally {
-            asr.close()
-        }
     }
 
     private fun needsConfirmation(text: String): Boolean {
@@ -384,6 +277,12 @@ class AgentService : Service() {
         val channel = NotificationChannel(CHANNEL, "Nimdroid session", NotificationManager.IMPORTANCE_LOW)
         channel.setShowBadge(false)
         manager.createNotificationChannel(channel)
+    }
+
+    private fun showToast(text: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+        }
     }
 
     private fun labelFor(state: AgentState): String = when (state) {
