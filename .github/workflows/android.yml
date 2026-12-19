@@ -1,109 +1,64 @@
-name: Build Android APKs
+name: Android Build
 
 on:
   push:
     branches: [main]
   workflow_dispatch:
 
-permissions:
-  contents: write
-
 jobs:
   build-debug:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Install Android SDK packages
-        run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Build debug APK
-        run: gradle :app:assembleDebug --no-daemon --stacktrace
-
-      - name: Upload debug APK artifact
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug
+      - name: Upload debug artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nimdroid-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
-          if-no-files-found: error
-
-      - name: Publish debug release
-        if: github.ref == 'refs/heads/main'
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: debug-latest
-          name: Nimdroid debug build
-          body: |
-            Automatic debug APK from the latest main branch.
-            Unsigned debug build. Allow "install unknown apps" on the phone.
-          files: app/build/outputs/apk/debug/app-debug.apk
-          make_latest: false
+          name: app-debug
+          path: app/build/outputs/apk/debug/*.apk
 
   build-release:
     runs-on: ubuntu-latest
+    needs: build-debug
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up JDK 17
-        uses: actions/setup-java@v4
+      - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
-
-      - name: Install Android SDK packages
+          java-version: '17'
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+      - name: Decode keystore
         run: |
-          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
-          yes | "$SDKMANAGER" --licenses > /dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-35" "build-tools;35.0.0"
-
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-
-      - name: Decode release keystore
-        run: |
-          echo "${{ secrets.RELEASE_KEYSTORE_BASE64 }}" | base64 -d > "$RUNNER_TEMP/release.jks"
-          ls -l "$RUNNER_TEMP/release.jks"
-
-      - name: Build release APK
+          echo "${{ secrets.KEYSTORE_BASE64 }}" | base64 -d > release.keystore
+      - name: Build Release APK
         env:
-          RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
-          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
-          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-        run: gradle :app:assembleRelease --no-daemon --stacktrace
-
-      - name: Upload release APK artifact
+          KEYSTORE_PATH: release.keystore
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: ./gradlew assembleRelease
+      - name: Upload release artifact
         uses: actions/upload-artifact@v4
         with:
-          name: nimdroid-release
-          path: app/build/outputs/apk/release/app-release.apk
-          if-no-files-found: error
-
-      - name: Publish release
-        if: github.ref == 'refs/heads/main'
+          name: app-release
+          path: app/build/outputs/apk/release/*.apk
+      - name: Publish release-latest
         uses: softprops/action-gh-release@v2
         with:
           tag_name: release-latest
-          name: Nimdroid release build
+          name: Nimdroid 0.4.2
           body: |
-            Automatic signed release APK from the latest main branch.
-            Version 0.4.1 (versionCode 9). Signed with the release key.
-            Install over previous release builds without uninstalling.
-          files: app/build/outputs/apk/release/app-release.apk
+            Nimdroid 0.4.2 (versionCode 10)
+            - Live transcription while speaking
+            - Instant local commands (open app, back, home, notifications, volume)
+            - Parallel screenshot capture with ASR
+          files: app/build/outputs/apk/release/*.apk
           make_latest: true
