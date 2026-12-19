@@ -1,1 +1,529 @@
-PLACEHOLDER_AGENTSERVICE
+package com.nimdroid.service
+
+import android.Manifest
+import android.app.Activity
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
+import android.app.Service
+import android.content.BroadcastReceiver
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.pm.PackageManager
+import android.content.pm.ServiceInfo
+import android.media.projection.MediaProjection
+import android.media.projection.MediaProjectionManager
+import android.os.Build
+import android.os.IBinder
+import android.os.PowerManager
+import android.view.WindowManager
+import androidx.core.app.NotificationCompat
+import androidx.core.app.ServiceCompat
+import androidx.core.content.ContextCompat
+import com.nimdroid.MainActivity
+import com.nimdroid.access.NimAccessibilityService
+import com.nimdroid.agent.AgentAction
+import com.nimdroid.agent.AgentBus
+import com.nimdroid.agent.AgentState
+import com.nimdroid.audio.AudioCapture
+import com.nimdroid.capture.ScreenCapture
+import com.nimdroid.data.SettingsStore
+import com.nimdroid.debug.ErrorReporter
+import com.nimdroid.nvidia.NimChatClient
+import com.nimdroid.nvidia.RivaAsrClient
+import com.nimdroid.speak.Speaker
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+
+class AgentService : Service() {
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private var sessionJob: Job? = null
+    private var overlayJob: Job? = null
+
+    private var projection: MediaProjection? = null
+    private var capture: ScreenCapture? = null
+    private var audio: AudioCapture? = null
+    private var speaker: Speaker? = null
+    private var wakeLock: PowerManager.WakeLock? = null
+
+    @Volatile
+    private var stopping = false
+
+    private var previousUncaught: Thread.UncaughtExceptionHandler? = null
+
+    private val projectionCallback = object : MediaProjection.Callback() {
+        override fun onStop() {
+            stopSession("Screen sharing ended")
+        }
+    }
+
+    private val screenOffReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == Intent.ACTION_SCREEN_OFF) stopSession("Screen off")
+        }
+    }
+
+    override fun onBind(intent: Intent?): IBinder? = null
+
+    override fun onCreate() {
+        super.onCreate()
+        previousUncaught = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            ErrorReporter.record("Uncaught exception", e.message ?: "crash", e)
+            previousUncaught?.uncaughtException(t, e)
+        }
+        createChannel()
+        registerReceiver(
+            screenOffReceiver,
+            IntentFilter(Intent.ACTION_SCREEN_OFF),
+            ContextCompat.RECEIVER_NOT_EXPORTED
+        )
+    }
+
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_STOP -> {
+                stopSession("Stopped by user")
+                return START_NOT_STICKY
+            }
+
+            ACTION_START -> {
+                if (stopping) return START_NOT_STICKY
+                val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
+                val data = intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
+                if (data == null) {
+                    showToast("No screen capture permission result")
+                    stopSession("No screen capture permission")
+                    return START_NOT_STICKY
+                }
+                // Promote to a foreground service of type mediaProjection BEFORE any
+                // call to getMediaProjection(). Android 14+ requires this order.
+                startForegroundNow("Starting session")
+                // Give the system time to register the foreground service before
+                // getMediaProjection() checks hasRunningForegroundService().
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!stopping) begin(resultCode, data)
+                }, 1000)
+                return START_NOT_STICKY
+            }
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun begin(resultCode: Int, data: Intent, attempt: Int = 0) {
+        if (stopping) return
+        if (attempt == 0) {
+            AgentBus.reset()
+            if (SettingsStore(this).apiKey.isBlank()) {
+                stopSession("No NVIDIA API key")
+                return
+            }
+            if (!NimAccessibilityService.isConnected()) {
+                stopSession("Accessibility service is off")
+                return
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                stopSession("Microphone permission is missing")
+                return
+            }
+        }
+
+        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
+        val projectionManager = getSystemService(MediaProjectionManager::class.java)
+        val p = try {
+            projectionManager.getMediaProjection(resultCode, data)
+        } catch (e: Exception) {
+            AgentBus.addLog("Projection error (attempt $attempt): ${e.message?.take(120)}")
+            ErrorReporter.record("Screen capture", e.message ?: "getMediaProjection failed", e)
+            showToast("Screen capture failed: ${e.message?.take(80) ?: "unknown error"}")
+            null
+        }
+        if (p == null) {
+            if (attempt < 2) {
+                AgentBus.addLog("Retrying screen capture in 1000 ms")
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!stopping) begin(resultCode, data, attempt + 1)
+                }, 1000)
+                return
+            }
+            showToast("Screen capture was not allowed. Tap START to try again.")
+            AgentBus.addLog("Screen capture was refused")
+            stopSession("Screen capture was refused")
+            return
+        }
+        projection = p
+        projection?.registerCallback(projectionCallback, android.os.Handler(mainLooper))
+
+        capture = ScreenCapture(this, projection!!, bounds.width(), bounds.height()).also { it.start() }
+        audio = AudioCapture().also {
+            if (!it.start()) {
+                stopSession("Could not start the microphone")
+                return
+            }
+        }
+        speaker = Speaker(this).also { it.setLanguage(SettingsStore(this).language) }
+
+        wakeLock = getSystemService(PowerManager::class.java)
+            .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "nimdroid:session")
+            .apply { acquire(SESSION_CAP_MS + 60_000) }
+
+        AgentBus.sessionActive.value = true
+        AgentBus.stopRequest = { stopSession("Stopped from the overlay") }
+        NimAccessibilityService.instance?.showOverlay()
+        NimAccessibilityService.instance?.updateOverlay("Listening")
+
+        overlayJob = scope.launch {
+            AgentBus.state.collect { state ->
+                NimAccessibilityService.instance?.updateOverlay(labelFor(state))
+                NimAccessibilityService.instance?.updateCharacter(state)
+            }
+        }
+
+        sessionJob = scope.launch {
+            launch {
+                delay(SESSION_CAP_MS)
+                stopSession("Session time limit reached (10 min)")
+            }
+            runAgent()
+        }
+        AgentBus.addLog("Session started")
+    }
+
+    private suspend fun runAgent() {
+        val store = SettingsStore(this)
+        // Resolve the ASR function id at runtime; NVIDIA rotates these ids per release.
+        // Manual value in Settings (non-blank, non-stale) overrides the lookup.
+        var asrFunctionId = store.asrFunctionId
+        if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
+            val res = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(store.apiKey, store.asrHost)
+                }
+            } catch (e: Exception) {
+                AgentBus.addLog("ASR lookup failed: ${e.message?.take(80)}")
+                ErrorReporter.record("ASR", "Function lookup failed: ${e.message ?: "unknown"}", e)
+                showToast("ASR function lookup failed: ${e.message?.take(60) ?: "unknown"}")
+                null
+            }
+            if (res == null || !res.found) {
+                val msg = res?.error ?: "No ASR function found."
+                AgentBus.addLog("ASR lookup: $msg (HTTP ${res?.httpStatus ?: 0}, ${res?.totalCount ?: 0} functions)")
+                if (res?.matchedNames?.isNotEmpty() == true) {
+                    AgentBus.addLog("Matched names: ${res.matchedNames.joinToString()}")
+                }
+                res?.matchedLines?.forEach { line ->
+                    AgentBus.addLog("ASR func: $line")
+                }
+                if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
+                    stopSession("No ASR function found. Tap Refresh function ID in Settings.")
+                    return
+                }
+            } else {
+                asrFunctionId = res.id!!
+                store.asrFunctionId = res.id
+                store.asrFunctionName = res.name.orEmpty()
+                AgentBus.addLog("ASR function: ${res.name} (${res.id})")
+            }
+        }
+        val asr = RivaAsrClient(store.apiKey, asrFunctionId, store.asrHost, store.language)
+        val chat = NimChatClient(store.apiKey, store.visionModel)
+        val history = mutableListOf<String>()
+        var actions = 0
+        var consecutiveErrors = 0
+
+        try {
+            while (currentCoroutineContext().isActive) {
+                AgentBus.state.value = AgentState.LISTENING
+                val pcm = try {
+                    withTimeoutOrNull(120_000) { audio?.nextUtterance() }
+                } catch (_: Exception) {
+                    break
+                } ?: continue
+
+                AgentBus.state.value = AgentState.TRANSCRIBING
+                val transcript = try {
+                    asr.transcribe(pcm)
+                } catch (e: Exception) {
+                    AgentBus.addLog("ASR error: ${e.message?.take(100)}")
+                    ErrorReporter.record("ASR", e.message ?: "ASR failed", e)
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 3) break
+                    delay(500)
+                    continue
+                }
+                if (transcript.isBlank()) continue
+                consecutiveErrors = 0
+                AgentBus.transcript.value = transcript
+                AgentBus.addLog("Heard: ${transcript.take(80)}")
+
+                if (needsConfirmation(transcript)) {
+                    speaker?.speak("This step can change or delete something. Say yes to continue.")
+                    val confirmPcm = withTimeoutOrNull(20_000) { audio?.nextUtterance() } ?: continue
+                    val confirmText = try {
+                        asr.transcribe(confirmPcm)
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    if (!isYes(confirmText)) {
+                        speaker?.speak("Cancelled.")
+                        AgentBus.addLog("Action cancelled by user")
+                        continue
+                    }
+                }
+
+                val frame = capture?.awaitFrame(1200)
+                if (frame == null) {
+                    AgentBus.addLog("No screen frame")
+                    delay(400)
+                    continue
+                }
+
+                AgentBus.state.value = AgentState.THINKING
+                val action = chat.decide(
+                    transcript = transcript,
+                    frame = frame,
+                    uiTree = NimAccessibilityService.instance?.screenSummary().orEmpty(),
+                    appPackage = NimAccessibilityService.instance?.currentPackage().orEmpty(),
+                    language = store.language,
+                    history = history.toList()
+                )
+                if (action == null) {
+                    consecutiveErrors++
+                    if (consecutiveErrors >= 3) break
+                    delay(300)
+                    continue
+                }
+                consecutiveErrors = 0
+                AgentBus.lastAction.value = action.describe()
+
+                if (action.type == "done") {
+                    if (action.say.isNotBlank()) {
+                        AgentBus.state.value = AgentState.SPEAKING
+                        speaker?.speak(action.say)
+                    }
+                    history.add("assistant: ${action.say}")
+                    continue
+                }
+                if (action.type == "wait") {
+                    delay(action.ms.coerceIn(200, 4000).toLong())
+                    continue
+                }
+                if (action.type == "speak") {
+                    speaker?.speak(action.say)
+                    continue
+                }
+
+                AgentBus.state.value = AgentState.ACTING
+                val ok = try {
+                    NimAccessibilityService.instance?.execute(action) ?: false
+                } catch (e: Exception) {
+                    AgentBus.addLog("Action error: ${e.message?.take(80)}")
+                    ErrorReporter.record("Action", e.message ?: "Action failed", e)
+                    false
+                }
+                AgentBus.addLog(if (ok) "Did: ${action.describe()}" else "Failed: ${action.describe()}")
+
+                actions++
+                delay(350)
+
+                if (action.say.isNotBlank()) {
+                    AgentBus.state.value = AgentState.SPEAKING
+                    speaker?.speak(action.say)
+                }
+                history.add("user: ${transcript.take(100)} -> ${action.describe()}")
+
+                if (actions >= MAX_ACTIONS) {
+                    stopSession("Action limit reached (30)")
+                    return
+                }
+            }
+            if (!stopping) stopSession("Agent loop ended")
+        } finally {
+            asr.close()
+        }
+    }
+
+    private fun needsConfirmation(text: String): Boolean {
+        val lower = text.lowercase()
+        return DESTRUCTIVE.any { lower.contains(it) }
+    }
+
+    private fun isYes(text: String): Boolean {
+        val lower = text.lowercase().trim()
+        return listOf("yes", "confirm", "ok", "okay", "نعم", "أكد", "oui").any { lower.contains(it) }
+    }
+
+    @Synchronized
+    private fun stopSession(reason: String) {
+        if (stopping) return
+        stopping = true
+        AgentBus.addLog(reason)
+        sessionJob?.cancel()
+        sessionJob = null
+        overlayJob?.cancel()
+        overlayJob = null
+
+        audio?.stop()
+        audio = null
+        capture?.stop()
+        capture = null
+        try {
+            projection?.unregisterCallback(projectionCallback)
+            projection?.stop()
+        } catch (_: Exception) {
+        }
+        projection = null
+        speaker?.stop()
+        speaker?.shutdown()
+        speaker = null
+        wakeLock?.let {
+            if (it.isHeld) it.release()
+        }
+        wakeLock = null
+
+        NimAccessibilityService.instance?.hideOverlay()
+        AgentBus.stopRequest = null
+        AgentBus.sessionActive.value = false
+        AgentBus.state.value = AgentState.IDLE
+        ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
+        stopSelf()
+    }
+
+    override fun onDestroy() {
+        if (!stopping) stopSession("Service destroyed")
+        try {
+            unregisterReceiver(screenOffReceiver)
+        } catch (_: Exception) {
+        }
+        scope.cancel()
+        super.onDestroy()
+    }
+
+    private fun startForegroundNow(text: String) {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        val type = if (Build.VERSION.SDK_INT >= 34) {
+            var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (hasMic) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            t
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+        } else {
+            0
+        }
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), type)
+        } catch (e: Exception) {
+            AgentBus.addLog("startForeground failed: ${e.message?.take(120)}")
+            ErrorReporter.record("Foreground service", e.message ?: "startForeground failed", e)
+            showToast("Foreground service failed: ${e.message?.take(80)}")
+        }
+        AgentBus.addLog("FGS promoted type=$type notificationActive=${isNotificationActive()}")
+    }
+
+    private fun isNotificationActive(): Boolean {
+        return try {
+            getSystemService(NotificationManager::class.java)?.activeNotifications?.any { it.id == NOTIF_ID } == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    private fun buildNotification(text: String): Notification {
+        val open = PendingIntent.getActivity(
+            this,
+            10,
+            Intent(this, MainActivity::class.java),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        val stop = PendingIntent.getService(
+            this,
+            11,
+            Intent(this, AgentService::class.java).setAction(ACTION_STOP),
+            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+        )
+        return NotificationCompat.Builder(this, CHANNEL)
+            .setSmallIcon(android.R.drawable.ic_btn_speak_now)
+            .setContentTitle("Nimdroid session")
+            .setContentText(text)
+            .setOngoing(true)
+            .setSilent(true)
+            .setContentIntent(open)
+            .addAction(0, "Stop", stop)
+            .build()
+    }
+
+    private fun showToast(text: String) {
+        android.os.Handler(android.os.Looper.getMainLooper()).post {
+            android.widget.Toast.makeText(this, text, android.widget.Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun createChannel() {
+        val manager = getSystemService(NotificationManager::class.java)
+        val channel = NotificationChannel(CHANNEL, "Nimdroid session", NotificationManager.IMPORTANCE_LOW)
+        channel.setShowBadge(false)
+        manager.createNotificationChannel(channel)
+    }
+
+    private fun labelFor(state: AgentState): String = when (state) {
+        AgentState.LISTENING -> "Listening"
+        AgentState.TRANSCRIBING -> "Hearing you"
+        AgentState.THINKING -> "Thinking"
+        AgentState.ACTING -> "Acting"
+        AgentState.SPEAKING -> "Speaking"
+        AgentState.ERROR -> "Error"
+        AgentState.IDLE -> "Idle"
+    }
+
+    companion object {
+        const val ACTION_START = "com.nimdroid.action.START"
+        const val ACTION_STOP = "com.nimdroid.action.STOP"
+        private const val EXTRA_RESULT_CODE = "result_code"
+        private const val EXTRA_RESULT_DATA = "result_data"
+        private const val CHANNEL = "nimdroid_session"
+        private const val NOTIF_ID = 42
+        private const val SESSION_CAP_MS = 10 * 60 * 1000L
+        private const val MAX_ACTIONS = 30
+
+        private val DESTRUCTIVE = listOf(
+            "delete", "remove", "uninstall", "erase", "format",
+            "buy", "pay", "purchase", "transfer", "send money",
+            "call", "dial", "send", "post", "publish",
+            "احذف", "امسح", "اشتر", "ادفع", "حول", "أرسل", "اتصل", "انشر"
+        )
+
+        fun start(context: Context, resultCode: Int, data: Intent) {
+            val intent = Intent(context, AgentService::class.java)
+                .setAction(ACTION_START)
+                .putExtra(EXTRA_RESULT_CODE, resultCode)
+                .putExtra(EXTRA_RESULT_DATA, data)
+            ContextCompat.startForegroundService(context, intent)
+        }
+
+        fun stop(context: Context) {
+            val request = AgentBus.stopRequest
+            if (request != null) {
+                request()
+                return
+            }
+            runCatching {
+                context.startService(
+                    Intent(context, AgentService::class.java).setAction(ACTION_STOP)
+                )
+            }
+        }
+    }
+}
