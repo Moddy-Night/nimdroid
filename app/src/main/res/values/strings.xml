@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Nimdroid</string>
+    <string name="accessibility_label">Nimdroid Control</string>
+    <string name="accessibility_description">Lets Nimdroid read the screen and tap, scroll or type for you during a session. Nothing is read outside a session.</string>
+</resources>
