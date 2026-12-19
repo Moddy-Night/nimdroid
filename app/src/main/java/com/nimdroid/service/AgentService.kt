@@ -30,6 +30,7 @@ import com.nimdroid.agent.AgentState
 import com.nimdroid.audio.AudioCapture
 import com.nimdroid.capture.ScreenCapture
 import com.nimdroid.data.SettingsStore
+import com.nimdroid.debug.ErrorReporter
 import com.nimdroid.nvidia.NimChatClient
 import com.nimdroid.nvidia.RivaAsrClient
 import com.nimdroid.speak.Speaker
@@ -60,6 +61,8 @@ class AgentService : Service() {
     @Volatile
     private var stopping = false
 
+    private var previousUncaught: Thread.UncaughtExceptionHandler? = null
+
     private val projectionCallback = object : MediaProjection.Callback() {
         override fun onStop() {
             stopSession("Screen sharing ended")
@@ -76,6 +79,11 @@ class AgentService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        previousUncaught = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            ErrorReporter.record("Uncaught exception", e.message ?: "crash", e)
+            previousUncaught?.uncaughtException(t, e)
+        }
         createChannel()
         registerReceiver(
             screenOffReceiver,
@@ -93,9 +101,6 @@ class AgentService : Service() {
 
             ACTION_START -> {
                 if (stopping) return START_NOT_STICKY
-                // Promote to a foreground service of type mediaProjection BEFORE any
-                // call to getMediaProjection(). Android 14+ requires this order.
-                startForegroundNow("Starting session")
                 val resultCode = intent.getIntExtra(EXTRA_RESULT_CODE, Activity.RESULT_CANCELED)
                 val data = intent.getParcelableExtra(EXTRA_RESULT_DATA, Intent::class.java)
                 if (data == null) {
@@ -103,48 +108,62 @@ class AgentService : Service() {
                     stopSession("No screen capture permission")
                     return START_NOT_STICKY
                 }
-                // Give the system a moment to register the foreground service before
+                // Promote to a foreground service of type mediaProjection BEFORE any
+                // call to getMediaProjection(). Android 14+ requires this order.
+                startForegroundNow("Starting session")
+                // Give the system time to register the foreground service before
                 // getMediaProjection() checks hasRunningForegroundService().
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     if (!stopping) begin(resultCode, data)
-                }, 200)
+                }, 1000)
                 return START_NOT_STICKY
             }
         }
         return START_NOT_STICKY
     }
 
-    private fun begin(resultCode: Int, data: Intent) {
+    private fun begin(resultCode: Int, data: Intent, attempt: Int = 0) {
         if (stopping) return
-        AgentBus.reset()
-        if (SettingsStore(this).apiKey.isBlank()) {
-            stopSession("No NVIDIA API key")
-            return
-        }
-        if (!NimAccessibilityService.isConnected()) {
-            stopSession("Accessibility service is off")
-            return
-        }
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
-            stopSession("Microphone permission is missing")
-            return
+        if (attempt == 0) {
+            AgentBus.reset()
+            if (SettingsStore(this).apiKey.isBlank()) {
+                stopSession("No NVIDIA API key")
+                return
+            }
+            if (!NimAccessibilityService.isConnected()) {
+                stopSession("Accessibility service is off")
+                return
+            }
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                stopSession("Microphone permission is missing")
+                return
+            }
         }
 
         val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val projectionManager = getSystemService(MediaProjectionManager::class.java)
-        projection = try {
+        val p = try {
             projectionManager.getMediaProjection(resultCode, data)
         } catch (e: Exception) {
-            AgentBus.addLog("Projection error: ${e.message?.take(120)}")
+            AgentBus.addLog("Projection error (attempt $attempt): ${e.message?.take(120)}")
+            ErrorReporter.record("Screen capture", e.message ?: "getMediaProjection failed", e)
             showToast("Screen capture failed: ${e.message?.take(80) ?: "unknown error"}")
             null
         }
-        if (projection == null) {
+        if (p == null) {
+            if (attempt < 2) {
+                AgentBus.addLog("Retrying screen capture in 1000 ms")
+                android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
+                    if (!stopping) begin(resultCode, data, attempt + 1)
+                }, 1000)
+                return
+            }
             showToast("Screen capture was not allowed. Tap START to try again.")
             AgentBus.addLog("Screen capture was refused")
             stopSession("Screen capture was refused")
             return
         }
+        projection = p
         projection?.registerCallback(projectionCallback, android.os.Handler(mainLooper))
 
         capture = ScreenCapture(this, projection!!, bounds.width(), bounds.height()).also { it.start() }
@@ -204,6 +223,7 @@ class AgentService : Service() {
                     asr.transcribe(pcm)
                 } catch (e: Exception) {
                     AgentBus.addLog("ASR error: ${e.message?.take(100)}")
+                    ErrorReporter.record("ASR", e.message ?: "ASR failed", e)
                     consecutiveErrors++
                     if (consecutiveErrors >= 3) break
                     delay(500)
@@ -276,6 +296,7 @@ class AgentService : Service() {
                     NimAccessibilityService.instance?.execute(action) ?: false
                 } catch (e: Exception) {
                     AgentBus.addLog("Action error: ${e.message?.take(80)}")
+                    ErrorReporter.record("Action", e.message ?: "Action failed", e)
                     false
                 }
                 AgentBus.addLog(if (ok) "Did: ${action.describe()}" else "Failed: ${action.describe()}")
@@ -357,13 +378,33 @@ class AgentService : Service() {
     }
 
     private fun startForegroundNow(text: String) {
+        val hasMic = ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
         val type = if (Build.VERSION.SDK_INT >= 34) {
-            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION or
-                ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            var t = ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+            if (hasMic) t = t or ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE
+            t
+        } else if (Build.VERSION.SDK_INT >= 29) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
         } else {
             0
         }
-        ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), type)
+        try {
+            ServiceCompat.startForeground(this, NOTIF_ID, buildNotification(text), type)
+        } catch (e: Exception) {
+            AgentBus.addLog("startForeground failed: ${e.message?.take(120)}")
+            ErrorReporter.record("Foreground service", e.message ?: "startForeground failed", e)
+            showToast("Foreground service failed: ${e.message?.take(80)}")
+        }
+        AgentBus.addLog("FGS promoted type=$type notificationActive=${isNotificationActive()}")
+    }
+
+    private fun isNotificationActive(): Boolean {
+        return try {
+            getSystemService(NotificationManager::class.java)?.activeNotifications?.any { it.id == NOTIF_ID } == true
+        } catch (_: Exception) {
+            false
+        }
     }
 
     private fun buildNotification(text: String): Notification {
