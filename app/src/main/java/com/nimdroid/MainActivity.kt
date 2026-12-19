@@ -8,6 +8,7 @@ import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
 import android.os.Bundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
@@ -67,10 +68,16 @@ import com.nimdroid.agent.AgentBus
 import com.nimdroid.agent.AgentState
 import com.nimdroid.data.SettingsStore
 import com.nimdroid.service.AgentService
+import com.nimdroid.debug.ErrorReporter
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prev = Thread.getDefaultUncaughtExceptionHandler()
+        Thread.setDefaultUncaughtExceptionHandler { t, e ->
+            ErrorReporter.record("Uncaught exception", e.message ?: "crash", e)
+            prev?.uncaughtException(t, e)
+        }
         setContent {
             NimdroidTheme {
                 NimdroidApp(this)
@@ -116,6 +123,7 @@ private fun NimdroidApp(activity: ComponentActivity) {
                 PackageManager.PERMISSION_GRANTED
         )
     }
+    var batteryGranted by remember { mutableStateOf(isBatteryUnrestricted(context)) }
 
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner) {
@@ -129,6 +137,7 @@ private fun NimdroidApp(activity: ComponentActivity) {
                     ContextCompat.checkSelfPermission(
                         context, Manifest.permission.POST_NOTIFICATIONS
                     ) == PackageManager.PERMISSION_GRANTED
+                batteryGranted = isBatteryUnrestricted(context)
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -144,6 +153,7 @@ private fun NimdroidApp(activity: ComponentActivity) {
             if (store.minimizeAfterStart) activity.moveTaskToBack(true)
         } else {
             toast(context, "Screen capture was not allowed")
+            ErrorReporter.record("Screen capture", "User did not grant screen capture consent")
         }
     }
 
@@ -193,14 +203,32 @@ private fun NimdroidApp(activity: ComponentActivity) {
                 store = store,
                 micGranted = micGranted,
                 accessEnabled = accessEnabled,
+                batteryGranted = batteryGranted,
                 onMicClick = { micLauncher.launch(Manifest.permission.RECORD_AUDIO) },
                 onAccessibilityClick = { openAccessibilitySettings(context) },
                 onBatteryClick = {
-                    runCatching {
-                        context.startActivity(
-                            Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
-                                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-                        )
+                    if (!isBatteryUnrestricted(context)) {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                                    .setData(Uri.parse("package:${context.packageName}"))
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }.onFailure {
+                            runCatching {
+                                context.startActivity(
+                                    Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                                )
+                            }
+                        }
+                    } else {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                                    .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                            )
+                        }
                     }
                 },
                 onClose = { settingsOpen = false }
@@ -233,6 +261,7 @@ private fun SessionScreen(
     val transcript by AgentBus.transcript.collectAsState()
     val lastAction by AgentBus.lastAction.collectAsState()
     val log by AgentBus.log.collectAsState()
+    val latestError by ErrorReporter.latest.collectAsState()
 
     Column(
         modifier = Modifier
@@ -336,6 +365,27 @@ private fun SessionScreen(
                             fontFamily = FontFamily.Monospace,
                             color = Color(0xFFB8C2D4)
                         )
+                    }
+                }
+            }
+        }
+
+        if (latestError != null) {
+            Card(
+                colors = CardDefaults.cardColors(containerColor = Color(0xFF2A1D00)),
+                shape = RoundedCornerShape(16.dp),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Last error", fontSize = 12.sp, color = Color(0xFFFFB74D))
+                    Text(latestError?.message ?: "", fontSize = 13.sp)
+                    Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(onClick = { ErrorReporter.copyToClipboard(context) }) {
+                            Text("Copy error report")
+                        }
+                        OutlinedButton(onClick = { ErrorReporter.share(context) }) {
+                            Text("Share report")
+                        }
                     }
                 }
             }
@@ -449,11 +499,13 @@ private fun SettingsScreen(
     store: SettingsStore,
     micGranted: Boolean,
     accessEnabled: Boolean,
+    batteryGranted: Boolean,
     onMicClick: () -> Unit,
     onAccessibilityClick: () -> Unit,
     onBatteryClick: () -> Unit,
     onClose: () -> Unit
 ) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     var apiKey by remember { mutableStateOf(store.apiKey) }
     var model by remember { mutableStateOf(store.visionModel) }
     var functionId by remember { mutableStateOf(store.asrFunctionId) }
@@ -607,15 +659,42 @@ private fun SettingsScreen(
         )
         PermissionRow(
             title = "Battery: allow background use",
-            ok = false,
+            ok = batteryGranted,
             button = "Open",
             onClick = onBatteryClick
+        )
+        Text(
+            if (batteryGranted) "Granted: background use is unrestricted."
+            else "Not granted. Open Battery settings and choose Unrestricted (or allow background use). Some phones call this Allow background activity.",
+            fontSize = 12.sp,
+            color = if (batteryGranted) Color(0xFF76B900) else Color(0xFFFFB74D)
         )
         Text(
             "Screen capture is asked again each time you press Start. That is an Android 14+ rule.",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary
         )
+
+        Spacer(Modifier.height(6.dp))
+        Text("Error report", fontSize = 18.sp, fontWeight = FontWeight.Bold)
+        Text(
+            "Copy or share the last error details, app version, device info and the activity log.",
+            fontSize = 12.sp,
+            color = MaterialTheme.colorScheme.secondary
+        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Button(
+                onClick = { ErrorReporter.copyToClipboard(context) },
+                modifier = Modifier.weight(1f)
+            ) { Text("Copy error report") }
+            OutlinedButton(
+                onClick = { ErrorReporter.share(context) },
+                modifier = Modifier.weight(1f)
+            ) { Text("Share report") }
+        }
 
         Spacer(Modifier.height(10.dp))
         Text(
@@ -664,6 +743,15 @@ private fun stateColor(state: AgentState): Color = when (state) {
     AgentState.ACTING -> Color(0xFF9575CD)
     AgentState.SPEAKING -> Color(0xFF4DD0E1)
     AgentState.ERROR -> Color(0xFFFF5252)
+}
+
+private fun isBatteryUnrestricted(context: Context): Boolean {
+    return try {
+        val pm = context.getSystemService(PowerManager::class.java)
+        pm?.isIgnoringBatteryOptimizations(context.packageName) == true
+    } catch (_: Exception) {
+        false
+    }
 }
 
 private fun isAccessibilityEnabled(context: Context): Boolean {
