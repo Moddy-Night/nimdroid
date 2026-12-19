@@ -152,11 +152,16 @@ private fun NimdroidApp(activity: ComponentActivity) {
     ) { result ->
         val data = result.data
         if (result.resultCode == Activity.RESULT_OK && data != null) {
+            // Only start after the consent result is received.
             AgentService.start(context, result.resultCode, data)
             if (store.minimizeAfterStart) activity.moveTaskToBack(true)
         } else {
-            toast(context, "Screen capture was not allowed")
-            ErrorReporter.record("Screen capture", "User did not grant screen capture consent")
+            // User cancelled or denied: do not start a session.
+            com.nimdroid.agent.AgentBus.addLog("Screen capture cancelled")
+            ErrorReporter.record("Screen capture", "Screen capture cancelled")
+            toast(context, "Screen capture cancelled")
+            // Make sure no stale service keeps running.
+            AgentService.stop(context)
         }
     }
 
@@ -612,7 +617,7 @@ private fun SettingsScreen(
                 scope.launch {
                     val result = try {
                         kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                            com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(apiKey)
+                            com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(apiKey, store.asrHost)
                         }
                     } catch (e: Exception) {
                         refreshStatus = "Lookup failed: ${e.message?.take(80) ?: "unknown"}"
@@ -623,16 +628,25 @@ private fun SettingsScreen(
                         )
                         null
                     }
-                    if (result == null && !refreshStatus.startsWith("Lookup failed")) {
-                        refreshStatus = "No ASR function found."
-                        toast(context, "No ASR function found")
-                    } else if (result != null) {
-                        functionId = result.id
-                        cachedModel = result.name
+                    if (result == null) {
+                        // already set
+                    } else if (result.found) {
+                        functionId = result.id!!
+                        cachedModel = result.name.orEmpty()
                         store.asrFunctionId = result.id
-                        store.asrFunctionName = result.name
-                        refreshStatus = "Found: ${result.name} (${result.id})"
+                        store.asrFunctionName = result.name.orEmpty()
+                        refreshStatus = "Found: ${result.name} (${result.id}) [HTTP ${result.httpStatus}, ${result.totalCount} functions]"
                         toast(context, "Found ${result.name}")
+                    } else {
+                        val diag = "HTTP ${result.httpStatus}, ${result.totalCount} functions, " +
+                            "matched: ${result.matchedNames.joinToString().ifBlank { "none" }}"
+                        refreshStatus = "${result.error} ($diag)"
+                        com.nimdroid.debug.ErrorReporter.record("ASR", result.error ?: "No ASR function found")
+                        com.nimdroid.agent.AgentBus.addLog("ASR lookup: ${result.error} ($diag)")
+                        if (result.bodyPreview.isNotBlank()) {
+                            com.nimdroid.agent.AgentBus.addLog("Response: ${result.bodyPreview.take(120)}")
+                        }
+                        toast(context, "No ASR function found")
                     }
                 }
             },
