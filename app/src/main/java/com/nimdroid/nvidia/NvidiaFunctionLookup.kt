@@ -12,7 +12,23 @@ import java.util.concurrent.TimeUnit
  */
 object NvidiaFunctionLookup {
 
-    data class Result(val id: String, val name: String)
+    data class Result(
+        val id: String?,
+        val name: String?,
+        val httpStatus: Int = 0,
+        val bodyPreview: String = "",
+        val totalCount: Int = 0,
+        val matchedNames: List<String> = emptyList(),
+        val error: String? = null
+    ) {
+        val found: Boolean get() = !id.isNullOrBlank()
+    }
+
+    // Known offline-capable multilingual ASR function ids, used as a last resort.
+    private val FALLBACK_IDS = listOf(
+        "b702f636-f60c-4a3d-a6f4-f3568c13bd7d" to "openai/whisper-large-v3",
+        "d3fe9151-442b-4204-a70d-5fcc597fd610" to "nvidia/parakeet-tdt-0.6b-v2"
+    )
 
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
@@ -20,12 +36,16 @@ object NvidiaFunctionLookup {
         .build()
 
     /**
-     * Looks up an ACTIVE ASR function matching whisper / nemotron-asr / canary / parakeet.
-     * Returns null when none is found. Throws IOException on network/HTTP errors.
+     * Looks up an ACTIVE ASR function. Returns diagnostics even when nothing matches.
+     * On HTTP 401/403 (no list_functions scope) falls back to known ids tested via gRPC.
      */
-    fun lookup(apiKey: String): Result? {
-        if (apiKey.isBlank()) throw IOException("No NVIDIA API key")
-        val url = "https://api.nvcf.nvidia.com/v2/nvcf/functions?visibility=public,authorized"
+    fun lookup(apiKey: String, host: String = "grpc.nvcf.nvidia.com:443"): Result {
+        if (apiKey.isBlank()) {
+            return Result(null, null, error = "No NVIDIA API key")
+        }
+        // visibility must be repeated array params, not comma-joined.
+        val url = "https://api.nvcf.nvidia.com/v2/nvcf/functions" +
+            "?visibility=authorized&visibility=private&visibility=public"
         val request = Request.Builder()
             .url(url)
             .header("Authorization", "Bearer $apiKey")
@@ -33,28 +53,109 @@ object NvidiaFunctionLookup {
             .get()
             .build()
 
-        client.newCall(request).execute().use { response ->
-            if (!response.isSuccessful) {
-                throw IOException("HTTP ${response.code}: ${response.message}")
-            }
-            val body = response.body?.string() ?: return null
-            val json = JSONObject(body)
-            val functions = json.optJSONArray("functions") ?: return null
+        val response = try {
+            client.newCall(request).execute()
+        } catch (e: Exception) {
+            return Result(null, null, error = "Network error: ${e.message}")
+        }
 
-            val matches = mutableListOf<Pair<Int, Result>>()
-            for (i in 0 until functions.length()) {
-                val obj = functions.optJSONObject(i) ?: continue
-                val status = obj.optString("status")
-                val name = obj.optString("name")
-                val id = obj.optString("id")
-                if (status != "ACTIVE") continue
-                if (id.isBlank() || name.isBlank()) continue
-                if (!name.matches(Regex("whisper|nemotron-asr|canary|parakeet", RegexOption.IGNORE_CASE))) continue
-                matches.add(priorityOf(name) to Result(id, name))
+        response.use { resp ->
+            val status = resp.code
+            val body = resp.body?.string().orEmpty()
+            val preview = body.take(200)
+
+            if (status == 401 || status == 403) {
+                // No list_functions scope: try known ids via a tiny gRPC probe.
+                val fallback = tryFallback(apiKey, host)
+                if (fallback != null) {
+                    return Result(
+                        id = fallback.first,
+                        name = fallback.second,
+                        httpStatus = status,
+                        bodyPreview = preview,
+                        error = "List endpoint returned HTTP $status; used fallback id"
+                    )
+                }
+                return Result(
+                    null, null,
+                    httpStatus = status,
+                    bodyPreview = preview,
+                    error = "List endpoint returned HTTP $status (no list_functions scope). " +
+                        "Enter the ASR function ID manually."
+                )
             }
-            if (matches.isEmpty()) return null
-            matches.sortBy { it.first }
-            return matches.first().second
+
+            if (!resp.isSuccessful) {
+                return Result(
+                    null, null,
+                    httpStatus = status,
+                    bodyPreview = preview,
+                    error = "HTTP $status: ${resp.message}"
+                )
+            }
+
+            val json = try { JSONObject(body) } catch (e: Exception) {
+                return Result(null, null, httpStatus = status, bodyPreview = preview,
+                    error = "Invalid JSON: ${e.message}")
+            }
+            val functions = json.optJSONArray("functions")
+            val total = functions?.length() ?: 0
+            val matched = mutableListOf<String>()
+            val candidates = mutableListOf<Pair<Int, Pair<String, String>>>()
+            if (functions != null) {
+                for (i in 0 until functions.length()) {
+                    val obj = functions.optJSONObject(i) ?: continue
+                    val st = obj.optString("status")
+                    val name = obj.optString("name")
+                    val id = obj.optString("id")
+                    if (st != "ACTIVE") continue
+                    if (id.isBlank() || name.isBlank()) continue
+                    if (!name.matches(Regex("whisper|nemotron-asr|canary|parakeet", RegexOption.IGNORE_CASE))) continue
+                    matched.add(name)
+                    candidates.add(priorityOf(name) to (id to name))
+                }
+            }
+            if (candidates.isEmpty()) {
+                return Result(
+                    null, null,
+                    httpStatus = status,
+                    bodyPreview = preview,
+                    totalCount = total,
+                    matchedNames = matched,
+                    error = "No ACTIVE whisper/canary/parakeet/nemotron-asr function found " +
+                        "($total functions returned)."
+                )
+            }
+            candidates.sortBy { it.first }
+            val (id, name) = candidates.first().second
+            return Result(
+                id = id,
+                name = name,
+                httpStatus = status,
+                bodyPreview = preview,
+                totalCount = total,
+                matchedNames = matched
+            )
+        }
+    }
+
+    private fun tryFallback(apiKey: String, host: String): Pair<String, String>? {
+        for ((id, name) in FALLBACK_IDS) {
+            if (probeId(apiKey, id, host)) return id to name
+        }
+        return null
+    }
+
+    private fun probeId(apiKey: String, id: String, host: String): Boolean {
+        return try {
+            val asr = RivaAsrClient(apiKey, id, host, "auto")
+            // 0.5s of silence; success (even empty transcript) means the id is valid.
+            val pcm = ByteArray(16000)
+            asr.transcribe(pcm)
+            asr.close()
+            true
+        } catch (e: Exception) {
+            false
         }
     }
 

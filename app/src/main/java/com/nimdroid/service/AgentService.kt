@@ -204,11 +204,12 @@ class AgentService : Service() {
     private suspend fun runAgent() {
         val store = SettingsStore(this)
         // Resolve the ASR function id at runtime; NVIDIA rotates these ids per release.
+        // Manual value in Settings (non-blank, non-stale) overrides the lookup.
         var asrFunctionId = store.asrFunctionId
         if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
-            val found = try {
+            val res = try {
                 kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
-                    com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(store.apiKey)
+                    com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(store.apiKey, store.asrHost)
                 }
             } catch (e: Exception) {
                 AgentBus.addLog("ASR lookup failed: ${e.message?.take(80)}")
@@ -216,16 +217,21 @@ class AgentService : Service() {
                 showToast("ASR function lookup failed: ${e.message?.take(60) ?: "unknown"}")
                 null
             }
-            if (found == null) {
+            if (res == null || !res.found) {
+                val msg = res?.error ?: "No ASR function found."
+                AgentBus.addLog("ASR lookup: $msg (HTTP ${res?.httpStatus ?: 0}, ${res?.totalCount ?: 0} functions)")
+                if (res?.matchedNames?.isNotEmpty() == true) {
+                    AgentBus.addLog("Matched names: ${res.matchedNames.joinToString()}")
+                }
                 if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
                     stopSession("No ASR function found. Tap Refresh function ID in Settings.")
                     return
                 }
             } else {
-                asrFunctionId = found.id
-                store.asrFunctionId = found.id
-                store.asrFunctionName = found.name
-                AgentBus.addLog("ASR function: ${found.name} (${found.id})")
+                asrFunctionId = res.id!!
+                store.asrFunctionId = res.id
+                store.asrFunctionName = res.name.orEmpty()
+                AgentBus.addLog("ASR function: ${res.name} (${res.id})")
             }
         }
         val asr = RivaAsrClient(store.apiKey, asrFunctionId, store.asrHost, store.language)
