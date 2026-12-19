@@ -17,6 +17,7 @@ object AgentBus {
     val state = MutableStateFlow(AgentState.IDLE)
     val sessionActive = MutableStateFlow(false)
     val transcript = MutableStateFlow("")
+    val partialTranscript = MutableStateFlow("")
     val lastAction = MutableStateFlow("")
     val log = MutableStateFlow<List<String>>(emptyList())
 
@@ -32,6 +33,7 @@ object AgentBus {
     fun reset() {
         state.value = AgentState.IDLE
         transcript.value = ""
+        partialTranscript.value = ""
         lastAction.value = ""
         log.value = emptyList()
     }
