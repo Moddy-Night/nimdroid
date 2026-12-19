@@ -48,8 +48,6 @@ import com.nimdroid.access.NimAccessibilityService
 import com.nimdroid.agent.AgentBus
 import com.nimdroid.agent.AgentState
 import com.nimdroid.data.SettingsStore
-import com.nimdroid.debug.ErrorReporter
-import com.nimdroid.debug.ErrorReporterDialog
 import com.nimdroid.service.AgentService
 import kotlinx.coroutines.flow.collectLatest
 
@@ -89,7 +87,6 @@ class MainActivity : ComponentActivity() {
         val log by AgentBus.log.collectAsState()
 
         var showSettings by remember { mutableStateOf(false) }
-        var showErrors by remember { mutableStateOf(false) }
 
         Scaffold(modifier = Modifier.fillMaxSize()) { padding ->
             Column(
@@ -144,7 +141,6 @@ class MainActivity : ComponentActivity() {
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     OutlinedButton(onClick = { showSettings = true }) { Text("Settings") }
-                    OutlinedButton(onClick = { showErrors = true }) { Text("Errors") }
                     OutlinedButton(onClick = { openAccessibility() }) { Text("Accessibility") }
                 }
             }
@@ -152,9 +148,6 @@ class MainActivity : ComponentActivity() {
 
         if (showSettings) {
             SettingsDialog(onDismiss = { showSettings = false })
-        }
-        if (showErrors) {
-            ErrorReporterDialog(onDismiss = { showErrors = false })
         }
 
         LaunchedEffect(Unit) {
@@ -186,11 +179,10 @@ class MainActivity : ComponentActivity() {
                     Spacer(Modifier.height(4.dp))
                     Text("Dead function ids: ${store.deadAsrFunctionIds.size}", fontSize = 11.sp, color = Color.Gray)
                     TextButton(onClick = {
-                        store.clearDeadAsrFunctions()
+                        store.deadAsrFunctionIds = emptySet()
                         asrFunctionId = store.asrFunctionId
                     }) { Text("Clear dead ids") }
                     TextButton(onClick = {
-                        // Refresh: clear saved id so lookup runs again next session.
                         store.asrFunctionId = ""
                         store.asrFunctionName = ""
                         asrFunctionId = ""
