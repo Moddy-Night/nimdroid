@@ -19,6 +19,8 @@ object NvidiaFunctionLookup {
         val bodyPreview: String = "",
         val totalCount: Int = 0,
         val matchedNames: List<String> = emptyList(),
+        val matchedLines: List<String> = emptyList(),
+        val candidates: List<Pair<String, String>> = emptyList(),
         val error: String? = null
     ) {
         val found: Boolean get() = !id.isNullOrBlank()
@@ -35,8 +37,19 @@ object NvidiaFunctionLookup {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    // Status values that clearly mean "disabled". Anything else (including missing) is accepted.
+    private val DISABLED_STATUSES = setOf(
+        "disabled", "inactive", "deleted", "archived", "failed", "error", "deprecated"
+    )
+
+    // Broad keyword set so we do not miss functions whose names differ from our guess.
+    private val KEYWORDS = listOf(
+        "asr", "speech", "stt", "transcribe", "transcription", "riva", "audio",
+        "whisper", "canary", "parakeet", "nemotron"
+    )
+
     /**
-     * Looks up an ACTIVE ASR function. Returns diagnostics even when nothing matches.
+     * Looks up an ASR function. Returns diagnostics even when nothing matches.
      * On HTTP 401/403 (no list_functions scope) falls back to known ids tested via gRPC.
      */
     fun lookup(apiKey: String, host: String = "grpc.nvcf.nvidia.com:443"): Result {
@@ -100,41 +113,53 @@ object NvidiaFunctionLookup {
             }
             val functions = json.optJSONArray("functions")
             val total = functions?.length() ?: 0
-            val matched = mutableListOf<String>()
-            val candidates = mutableListOf<Pair<Int, Pair<String, String>>>()
+
+            val matchedNames = mutableListOf<String>()
+            val matchedLines = mutableListOf<String>()
+            val candidateList = mutableListOf<Triple<Int, String, String>>() // priority, id, name
+
             if (functions != null) {
                 for (i in 0 until functions.length()) {
                     val obj = functions.optJSONObject(i) ?: continue
                     val st = obj.optString("status")
                     val name = obj.optString("name")
                     val id = obj.optString("id")
-                    if (st != "ACTIVE") continue
                     if (id.isBlank() || name.isBlank()) continue
-                    if (!name.matches(Regex("whisper|nemotron-asr|canary|parakeet", RegexOption.IGNORE_CASE))) continue
-                    matched.add(name)
-                    candidates.add(priorityOf(name) to (id to name))
+                    val statusLower = st.lowercase()
+                    if (statusLower in DISABLED_STATUSES) continue
+                    val nameLower = name.lowercase()
+                    if (!KEYWORDS.any { nameLower.contains(it) }) continue
+                    matchedNames.add(name)
+                    matchedLines.add("$id | ${st.ifBlank { "(no status)" }} | $name")
+                    candidateList.add(Triple(priorityOf(name), id, name))
                 }
             }
-            if (candidates.isEmpty()) {
+
+            if (candidateList.isEmpty()) {
                 return Result(
                     null, null,
                     httpStatus = status,
                     bodyPreview = preview,
                     totalCount = total,
-                    matchedNames = matched,
-                    error = "No ACTIVE whisper/canary/parakeet/nemotron-asr function found " +
-                        "($total functions returned)."
+                    matchedNames = matchedNames,
+                    matchedLines = matchedLines,
+                    candidates = emptyList(),
+                    error = "No ASR function found ($total functions returned)."
                 )
             }
-            candidates.sortBy { it.first }
-            val (id, name) = candidates.first().second
+
+            candidateList.sortBy { it.first }
+            val best = candidateList.first()
+            val candidates = candidateList.map { it.second to it.third }
             return Result(
-                id = id,
-                name = name,
+                id = best.second,
+                name = best.third,
                 httpStatus = status,
                 bodyPreview = preview,
                 totalCount = total,
-                matchedNames = matched
+                matchedNames = matchedNames,
+                matchedLines = matchedLines,
+                candidates = candidates
             )
         }
     }
@@ -163,10 +188,12 @@ object NvidiaFunctionLookup {
         val lower = name.lowercase()
         return when {
             lower.contains("whisper") -> 0
-            lower.contains("nemotron") && lower.contains("asr") -> 1
-            lower.contains("canary") -> 2
-            lower.contains("parakeet") -> 3
-            else -> 4
+            lower.contains("multilingual") && (lower.contains("ar") || lower.contains("arabic")) -> 1
+            lower.contains("multilingual") -> 2
+            lower.contains("canary") -> 3
+            lower.contains("parakeet") -> 4
+            lower.contains("nemotron") -> 5
+            else -> 6
         }
     }
 }
