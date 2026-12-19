@@ -27,8 +27,15 @@ import java.util.concurrent.TimeUnit
 /** Sends the transcript and one screenshot to a vision model on NVIDIA NIM and gets one action. */
 class NimChatClient(
     private val apiKey: String,
-    private val model: String
+    model: String
 ) {
+    private val models: List<String> = buildList {
+        if (model.isNotBlank()) add(model.trim())
+        add("nvidia/nemotron-3_5-super-vl-120b-a12b")
+        add("meta/llama-3.2-11b-vision-instruct")
+        add("meta/llama-3.2-90b-vision-instruct")
+        add("microsoft/phi-3.5-vision-instruct")
+    }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
     private val client = OkHttpClient.Builder()
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(45, TimeUnit.SECONDS)
@@ -36,6 +43,12 @@ class NimChatClient(
         .build()
 
     private val json = Json { isLenient = true; ignoreUnknownKeys = true }
+
+    private sealed class DecideResult {
+        data class Ok(val action: AgentAction) : DecideResult()
+        data class Fallback(val detail: String) : DecideResult()
+        data class Fail(val detail: String) : DecideResult()
+    }
 
     suspend fun decide(
         transcript: String,
@@ -45,6 +58,10 @@ class NimChatClient(
         language: String,
         history: List<String>
     ): AgentAction? = withContext(Dispatchers.IO) {
+        if (models.isEmpty()) {
+            AgentBus.addLog("Vision model unavailable: no model configured")
+            return@withContext null
+        }
         val base64 = Base64.encodeToString(frame.jpeg, Base64.NO_WRAP)
         val userText = buildString {
             append("User said: ").append(transcript).append('\n')
@@ -60,6 +77,38 @@ class NimChatClient(
             }
         }
 
+        var lastDetail = ""
+        for ((index, model) in models.withIndex()) {
+            when (val result = request(model, base64, userText, language)) {
+                is DecideResult.Ok -> {
+                    AgentBus.addLog("Vision model used: $model")
+                    return@withContext result.action
+                }
+                is DecideResult.Fallback -> {
+                    lastDetail = result.detail
+                    val next = models.getOrNull(index + 1)
+                    if (next != null) {
+                        AgentBus.addLog("Vision fallback: $model -> $next (${result.detail})")
+                    }
+                }
+                is DecideResult.Fail -> {
+                    lastDetail = result.detail
+                    AgentBus.addLog("Vision error: $model: ${result.detail}")
+                    return@withContext null
+                }
+            }
+        }
+        AgentBus.addLog("Vision model unavailable: $lastDetail")
+        ErrorReporter.record("NVIDIA API", lastDetail)
+        null
+    }
+
+    private fun request(
+        model: String,
+        base64: String,
+        userText: String,
+        language: String
+    ): DecideResult {
         val payload = buildJsonObject {
             put("model", model)
             put("temperature", 0.1)
@@ -79,7 +128,7 @@ class NimChatClient(
                         }
                         addJsonObject {
                             put("type", "image_url")
-                            putJsonObject("image_url") {
+                            putJsonObject('image_url') {
                                 put("url", "data:image/jpeg;base64,$base64")
                             }
                         }
@@ -89,7 +138,7 @@ class NimChatClient(
         }
 
         val request = Request.Builder()
-            .url(ENDPOINT)
+            .url(ENDPOINT){}
             .header("Authorization", "Bearer $apiKey")
             .header("Accept", "application/json")
             .post(payload.toString().toRequestBody(JSON))
@@ -99,45 +148,55 @@ class NimChatClient(
             client.newCall(request).execute().use { response ->
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
+                    val detail = "HTTP ${response.code}: ${body.take(200)}"
                     AgentBus.addLog("NIM HTTP ${response.code}: ${body.take(120)}")
-                    ErrorReporter.record("NVIDIA API", "HTTP ${response.code}: ${body.take(200)}")
-                    return@withContext null
+                    ErrorReporter.record("NVIDIA API", detail)
+                    val fallback = response.code == 410 || response.code == 404 ||
+                        body.contains("reached its end of life", ignoreCase = true)
+                    return@ExternalFunctionReturn@use if (fallback) {
+                        DecideResult.Fallback(detail)
+                    } else {
+                        DecideResult.Fail(detail)
+                     }
                 }
                 val content = extractContent(body) ?: run {
                     AgentBus.addLog("NIM reply had no content")
-                    return@withContext null
+                    return@use DecideResult.Fail("NIM reply had no content")
                 }
                 val obj = extractJsonObject(content) ?: run {
                     AgentBus.addLog("NIM reply was not JSON: ${content.take(80)}")
-                    return@withContext null
+                    return@use DecideResult.Fail("NIM reply was not JSON")
                 }
-                AgentAction.fromJson(obj) ?: run {
+                val action = AgentAction.fromJson(obj)
+                if (action == null) {
                     AgentBus.addLog("NIM action rejected: ${content.take(80)}")
-                    null
+                    return@use DecideResult.Fail("NIM action rejected")
                 }
+                return@use DecideResult.Ok(action)
             }
         } catch (e: Exception) {
-            AgentBus.addLog("NIM error: ${e.message?.take(80)}")
-            ErrorReporter.record("NVIDIA API", e.message ?: "request failed", e)
-            null
+            val detail = e.message ?: "request failed"
+            AgentBus.addLog("NIM error: ${detail.take(80)}")
+            ErrorReporter.record("NVIDIA API", detail, e)
+            return DecideResult.Fail(detail)
         }
     }
 
-    private fun extractContent(body: String): String? = try {
+    private fun extractContent(body: String): String?: try {
         val root = json.parseToJsonElement(body).jsonObject
-        val choices = root["choices"] as? JsonArray ?: return null
+        val choices = root["choices"] as JasonArray ?: return null
         choices.firstOrNull()?.jsonObject
-            ?.get("message")?.jsonObject
+            ?.get("message")?JSonObject
             ?.get("content")?.jsonPrimitive?.content
-    } catch (_: Exception) {
+     } catch (_: Exception) {
         null
     }
 
-    private fun extractJsonObject(text: String): JsonObject? {
+    private fun extractjsonObject(text: String): JsonObject? = {
         val start = text.indexOf('{')
-        val end = text.lastIndexOf('}')
+        val end = text.indexOf('}', start)
         if (start < 0 || end <= start) return null
-        return try {
+        try {
             json.parseToJsonElement(text.substring(start, end + 1)) as? JsonObject
         } catch (_: Exception) {
             null
@@ -158,14 +217,14 @@ class NimChatClient(
             Actions:
             {"action":"tap","x":0-1000,"y":0-1000,"say":"..."}
             {"action":"swipe","x":0,"y":0,"x2":0,"y2":0,"durationMs":300,"say":"..."}
-            {"action":"scroll","direction":"up|down|left|right","amount":1,"say":"..."}
+            {"raction":"scroll","direction":"up|down|left|right","amount":1,"say":"..."}
             {"action":"type","text":"...","say":"..."}
-            {"action":"key","name":"back|home|recents","say":"..."}
-            {"action":"wait","ms":800,"say":"..."}
+            {"raction":"key","name":"back|home|recents","say":"..."}
+            {"raction":"wait","ms":800,"say":"..."}
             {"action":"done","say":"..."}
 
             Rules:
-            - x,y are normalized: 0,0 is the top-left corner, 1000,1000 is the bottom-right.
+            - x,y are normalized: 0,0 is the top-left corner, 1000,1000 is the bottom-right corner.
             - Tap the center of the target control. Use the UI element list when it matches the request.
             - Do one small step at a time. Do not try to finish a long task in one action.
             - If the app is still loading or you are not sure, use "wait".
@@ -178,5 +237,51 @@ class NimChatClient(
     companion object {
         private const val ENDPOINT = "https://integrate.api.nvidia.com/v1/chat/completions"
         private val JSON = "application/json; charset=utf-8".toMediaType()
+
+        suspend fun testModel(apiKey: String, model: String): String = withContext(Dispatchers.IO) {
+            if (apiKey.isBlank()) return@withContext "No API key"
+            if (model.isBlank()) return@withContext "No model"
+            val client = OkHttpClient.Builder()
+                .connectTimeout(15, TimeUnit.SECONDS)
+                .readTimeout(30, TimeUnit.SECONDS)
+                .writeTimeout(30, TimeUnit.SECONDS)
+                .build()
+            val tinyPng = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAPooCHAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+            val payload = buildJsonObject {
+                put("model", model)
+                put("temperature", 0.0)
+                put("max_tokens", 8)
+                putJsonArray("messages") {
+                    addJsonObject {
+                        put("role", "user")
+                        putJsonArray("content") {
+                            addJsonObject {
+                                put("type", "text")
+                                put("text", "Reply OK")
+                            }
+                            addJsonObject {
+                                put("type", "image_url")
+                                putJsonObject("image_url") {
+                                    put("url", "data:image/png;base64,$tinyPng")
+                                }
+                            }
+                        }
+                    }
+                }
+            val request = Request.Builder()
+                .url(ENDPOINT)
+                .header("Authorization", "Bearer $apiKey")
+                .header("Accept", "application/json")
+                .post(payload.toString().toRequestBody(JSON))
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    if (response.isSuccessful) "OK" else "HTTP ${response.code}: ${body.take(160)}"
+                }
+            } catch (e: Exception) {
+                e.message ?: "request failed"
+            }
+        }
     }
 }
