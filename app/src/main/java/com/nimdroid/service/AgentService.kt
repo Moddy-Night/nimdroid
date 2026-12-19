@@ -203,7 +203,32 @@ class AgentService : Service() {
 
     private suspend fun runAgent() {
         val store = SettingsStore(this)
-        val asr = RivaAsrClient(store.apiKey, store.asrFunctionId, store.asrHost, store.language)
+        // Resolve the ASR function id at runtime; NVIDIA rotates these ids per release.
+        var asrFunctionId = store.asrFunctionId
+        if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
+            val found = try {
+                kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                    com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(store.apiKey)
+                }
+            } catch (e: Exception) {
+                AgentBus.addLog("ASR lookup failed: ${e.message?.take(80)}")
+                ErrorReporter.record("ASR", "Function lookup failed: ${e.message ?: "unknown"}", e)
+                showToast("ASR function lookup failed: ${e.message?.take(60) ?: "unknown"}")
+                null
+            }
+            if (found == null) {
+                if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
+                    stopSession("No ASR function found. Tap Refresh function ID in Settings.")
+                    return
+                }
+            } else {
+                asrFunctionId = found.id
+                store.asrFunctionId = found.id
+                store.asrFunctionName = found.name
+                AgentBus.addLog("ASR function: ${found.name} (${found.id})")
+            }
+        }
+        val asr = RivaAsrClient(store.apiKey, asrFunctionId, store.asrHost, store.language)
         val chat = NimChatClient(store.apiKey, store.visionModel)
         val history = mutableListOf<String>()
         var actions = 0

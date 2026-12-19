@@ -64,6 +64,9 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import com.nimdroid.agent.AgentBus
 import com.nimdroid.agent.AgentState
 import com.nimdroid.data.SettingsStore
@@ -506,9 +509,12 @@ private fun SettingsScreen(
     onClose: () -> Unit
 ) {
     val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var apiKey by remember { mutableStateOf(store.apiKey) }
     var model by remember { mutableStateOf(store.visionModel) }
     var functionId by remember { mutableStateOf(store.asrFunctionId) }
+    var cachedModel by remember { mutableStateOf(store.asrFunctionName) }
+    var refreshStatus by remember { mutableStateOf("") }
     var host by remember { mutableStateOf(store.asrHost) }
     var language by remember { mutableStateOf(store.language) }
     var minimize by remember { mutableStateOf(store.minimizeAfterStart) }
@@ -569,7 +575,7 @@ private fun SettingsScreen(
             }
         }
         Text(
-            "Auto lets Whisper detect the spoken language. Arabic uses ar-AR on NVIDIA.",
+            "Auto lets Whisper detect the spoken language. Arabic uses ar.",
             fontSize = 12.sp,
             color = MaterialTheme.colorScheme.secondary
         )
@@ -589,6 +595,58 @@ private fun SettingsScreen(
             label = { Text("ASR function ID (Whisper large-v3)") },
             singleLine = true
         )
+        if (cachedModel.isNotBlank()) {
+            Text(
+                "Cached model: $cachedModel",
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
+        Button(
+            onClick = {
+                if (apiKey.isBlank()) {
+                    toast(context, "Add your NVIDIA API key first")
+                    return@Button
+                }
+                refreshStatus = "Looking up..."
+                scope.launch {
+                    val result = try {
+                        kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                            com.nimdroid.nvidia.NvidiaFunctionLookup.lookup(apiKey)
+                        }
+                    } catch (e: Exception) {
+                        refreshStatus = "Lookup failed: ${e.message?.take(80) ?: "unknown"}"
+                        com.nimdroid.debug.ErrorReporter.record(
+                            "ASR",
+                            "Function lookup failed: ${e.message ?: "unknown"}",
+                            e
+                        )
+                        null
+                    }
+                    if (result == null && !refreshStatus.startsWith("Lookup failed")) {
+                        refreshStatus = "No ASR function found."
+                        toast(context, "No ASR function found")
+                    } else if (result != null) {
+                        functionId = result.id
+                        cachedModel = result.name
+                        store.asrFunctionId = result.id
+                        store.asrFunctionName = result.name
+                        refreshStatus = "Found: ${result.name} (${result.id})"
+                        toast(context, "Found ${result.name}")
+                    }
+                }
+            },
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Text("Refresh function ID")
+        }
+        if (refreshStatus.isNotBlank()) {
+            Text(
+                refreshStatus,
+                fontSize = 12.sp,
+                color = MaterialTheme.colorScheme.secondary
+            )
+        }
 
         OutlinedTextField(
             value = host,
@@ -628,6 +686,7 @@ private fun SettingsScreen(
                 store.apiKey = apiKey
                 store.visionModel = model
                 store.asrFunctionId = functionId
+                store.asrFunctionName = cachedModel
                 store.asrHost = host
                 store.language = language
                 store.minimizeAfterStart = minimize
