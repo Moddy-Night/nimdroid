@@ -89,7 +89,7 @@ class SettingsStore(context: Context) {
         private const val KEY_MINIMIZE = "minimize"
         private const val KEY_CHARACTER_3D = "character_3d"
 
-        const val DEFAULT_VISION_MODEL = "nvidia/nemotron-nano-12b-v2-vl"
+        const val DEFAULT_VISION_MODEL = "nvidia/nemotron-3_5-super-vl-120b-a12b"
         // Resolved at runtime via NvidiaFunctionLookup; left empty so a stale id is never used.
         const val DEFAULT_ASR_FUNCTION = ""
         const val STALE_ASR_FUNCTION = "b702f636-f60c-4a3d-a6f4-f3568c13bd7d"

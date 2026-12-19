@@ -100,10 +100,10 @@ jobs:
         uses: softprops/action-gh-release@v2
         with:
           tag_name: release-latest
-          name: Nimdroid 0.4.3
+          name: Nimdroid 0.4.4
           body: |
             Automatic signed release APK from the latest main branch.
-            Version 0.4.3 (versionCode 11). Signed with the release key.
+            Version 0.4.4 (versionCode 12). Signed with the release key.
             Android SpeechRecognizer fast path, live partials, instant commands.
             Install over previous release builds without uninstalling.
           files: app/build/outputs/apk/release/app-release.apk

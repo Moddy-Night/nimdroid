@@ -14,8 +14,8 @@ android {
         applicationId = "com.nimdroid"
         minSdk = 33
         targetSdk = 35
-        versionCode = 11
-        versionName = "0.4.3"
+        versionCode = 12
+        versionName = "0.4.4"
         ndk {
             abiFilters += "arm64-v8a"
         }
