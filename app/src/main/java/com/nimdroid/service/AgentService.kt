@@ -10,7 +10,6 @@ import android.app.Service
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
-import android.content.IntentFilter
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.media.projection.MediaProjection
@@ -24,6 +23,7 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.nimdroid.MainActivity
 import com.nimdroid.access.NimAccessibilityService
+import com.nimdroid.agent.AgentAction
 import com.nimdroid.agent.AgentBus
 import com.nimdroid.agent.AgentState
 import com.nimdroid.audio.AudioCapture
@@ -156,6 +156,7 @@ class AgentService : Service() {
         overlayJob = scope.launch {
             AgentBus.state.collect { state ->
                 NimAccessibilityService.instance?.updateOverlay(labelFor(state))
+                NimAccessibilityService.instance?.updateCharacter(state)
             }
         }
 
@@ -251,6 +252,10 @@ class AgentService : Service() {
                 }
                 if (action.type == "wait") {
                     delay(action.ms.coerceIn(200, 4000).toLong())
+                    continue
+                }
+                if (action.type == "speak") {
+                    speaker?.speak(action.say)
                     continue
                 }
 
