@@ -21,7 +21,7 @@ import java.util.concurrent.atomic.AtomicReference
  * Nothing is written to disk.
  */
 class ScreenCapture(
-    context: Context,
+    private val context: Context,
     private val projection: MediaProjection,
     private val screenWidth: Int,
     private val screenHeight: Int

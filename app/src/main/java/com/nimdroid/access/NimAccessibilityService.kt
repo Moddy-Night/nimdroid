@@ -43,12 +43,10 @@ class NimAccessibilityService : AccessibilityService() {
         super.onDestroy()
     }
 
-    // ---------------------------------------------------------------- screen read
-
     /** Short text form of the visible UI tree, with coordinates normalized to 0..1000. */
     fun screenSummary(): String {
         val root = rootInActiveWindow ?: return ""
-        val metrics = windowManager.currentWindowMetrics.bounds
+        val metrics = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val w = metrics.width().coerceAtLeast(1)
         val h = metrics.height().coerceAtLeast(1)
         val out = StringBuilder()
@@ -64,11 +62,12 @@ class NimAccessibilityService : AccessibilityService() {
                 val rect = Rect()
                 node.getBoundsInScreen(rect)
                 if (rect.width() > 0 && rect.height() > 0) {
-                    out.append('[')
-                        .append(rect.left * 1000 / w).append(',')
-                        .append(rect.top * 1000 / h).append(',')
-                        .append(rect.right * 1000 / w).append(',')
-                        .append(rect.bottom * 1000 / h).append("] ")
+                    val x1 = rect.left * 1000 / w
+                    val y1 = rect.top * 1000 / h
+                    val x2 = rect.right * 1000 / w
+                    val y2 = rect.bottom * 1000 / h
+                    out.append('[').append(x1).append(',').append(y1).append(',')
+                        .append(x2).append(',').append(y2).append("] ")
                     if (!label.isNullOrBlank()) out.append('"').append(label.take(80)).append("\" ")
                     if (node.isEditable) out.append("EDIT ")
                     if (node.isClickable) out.append("TAP ")
@@ -85,10 +84,8 @@ class NimAccessibilityService : AccessibilityService() {
 
     fun currentPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
 
-    // ---------------------------------------------------------------- actions
-
     fun execute(action: AgentAction): Boolean {
-        val bounds = windowManager.currentWindowMetrics.bounds
+        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val w = bounds.width().toFloat().coerceAtLeast(1f)
         val h = bounds.height().toFloat().coerceAtLeast(1f)
         fun px(v: Int) = v / 1000f * w
@@ -130,7 +127,7 @@ class NimAccessibilityService : AccessibilityService() {
     }
 
     private fun scroll(direction: String, amount: Int): Boolean {
-        val bounds = windowManager.currentWindowMetrics.bounds
+        val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
         val cx = bounds.width() / 2f
         val cy = bounds.height() / 2f
         val span = bounds.height() * 0.55f * amount.coerceIn(1, 3)
@@ -150,8 +147,6 @@ class NimAccessibilityService : AccessibilityService() {
         }
         return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
-
-    // ---------------------------------------------------------------- overlay
 
     fun showOverlay() {
         if (overlay != null) return

@@ -61,6 +61,9 @@ protobuf {
     }
     generateProtoTasks {
         all().forEach { task ->
+            task.builtins {
+                create("java")
+            }
             task.plugins {
                 create("grpc")
             }
@@ -77,7 +80,7 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
-    implementation("androidx.security:security-crypto:1.0.0")
+    implementation("androidx.security:security-crypto:1.1.0-alpha06")
 
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.ui:ui-graphics")
