@@ -6,6 +6,10 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
+/**
+ * Resolves an ASR function id at runtime instead of hard-coding it.
+ * NVIDIA rotates function ids per release, so a stale id returns NOT_FOUND.
+ */
 object NvidiaFunctionLookup {
 
     data class Result(
@@ -22,8 +26,9 @@ object NvidiaFunctionLookup {
         val found: Boolean get() = !id.isNullOrBlank()
     }
 
+    // Known offline-capable multilingual ASR function ids, used only when the account
+    // has no list_functions scope (HTTP 401/403). The stale whisper id is excluded.
     val FALLBACK_IDS = listOf(
-        "b702f636-f60c-4a3d-a6f4-f3568c13bd7d" to "openai/whisper-large-v3",
         "d3fe9151-442b-4204-a70d-5fcc597fd610" to "nvidia/parakeet-tdt-0.6b-v2"
     )
 
@@ -32,19 +37,26 @@ object NvidiaFunctionLookup {
         .readTimeout(30, TimeUnit.SECONDS)
         .build()
 
+    // Status values that clearly mean "disabled". Anything else (including missing) is accepted.
     private val DISABLED_STATUSES = setOf(
         "disabled", "inactive", "deleted", "archived", "failed", "error", "deprecated"
     )
 
+    // Broad keyword set so we do not miss functions whose names differ from our guess.
     private val KEYWORDS = listOf(
         "asr", "speech", "stt", "transcribe", "transcription", "riva", "audio",
         "whisper", "canary", "parakeet", "nemotron"
     )
 
+    /**
+     * Looks up an ASR function. Returns diagnostics even when nothing matches.
+     * On HTTP 401/403 (no list_functions scope) falls back to known ids tested via gRPC.
+     */
     fun lookup(apiKey: String, host: String = "grpc.nvcf.nvidia.com:443"): Result {
         if (apiKey.isBlank()) {
             return Result(null, null, error = "No NVIDIA API key")
         }
+        // visibility must be repeated array params, not comma-joined.
         val url = "https://api.nvcf.nvidia.com/v2/nvcf/functions" +
             "?visibility=authorized&visibility=private&visibility=public"
         val request = Request.Builder()
@@ -66,6 +78,7 @@ object NvidiaFunctionLookup {
             val preview = body.take(200)
 
             if (status == 401 || status == 403) {
+                // No list_functions scope: try known ids via a tiny gRPC probe.
                 val fallback = tryFallback(apiKey, host)
                 if (fallback != null) {
                     return Result(
@@ -104,7 +117,7 @@ object NvidiaFunctionLookup {
 
             val matchedNames = mutableListOf<String>()
             val matchedLines = mutableListOf<String>()
-            val candidateList = mutableListOf<Triple<Int, String, String>>()
+            val candidateList = mutableListOf<Triple<Int, String, String>>() // priority, id, name
 
             if (functions != null) {
                 for (i in 0 until functions.length()) {
@@ -162,6 +175,7 @@ object NvidiaFunctionLookup {
     private fun probeId(apiKey: String, id: String, host: String): Boolean {
         return try {
             val asr = RivaAsrClient(apiKey, id, host, "auto")
+            // 0.5s of silence; success (even empty transcript) means the id is valid.
             val pcm = ByteArray(16000)
             asr.transcribe(pcm)
             asr.close()

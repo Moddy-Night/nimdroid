@@ -108,7 +108,11 @@ class AgentService : Service() {
                     stopSession("No screen capture permission")
                     return START_NOT_STICKY
                 }
+                // Promote to a foreground service of type mediaProjection BEFORE any
+                // call to getMediaProjection(). Android 14+ requires this order.
                 startForegroundNow("Starting session")
+                // Give the system time to register the foreground service before
+                // getMediaProjection() checks hasRunningForegroundService().
                 android.os.Handler(android.os.Looper.getMainLooper()).postDelayed({
                     if (!stopping) begin(resultCode, data)
                 }, 1000)
@@ -199,6 +203,8 @@ class AgentService : Service() {
 
     private suspend fun runAgent() {
         val store = SettingsStore(this)
+        // Resolve the ASR function id at runtime; NVIDIA rotates these ids per release.
+        // Manual value in Settings (non-blank, non-stale) overrides the lookup.
         var asrFunctionId = store.asrFunctionId
         var asrFunctionName = store.asrFunctionName
         var lookupCandidates: List<Pair<String, String>> = emptyList()
@@ -227,8 +233,9 @@ class AgentService : Service() {
                     AgentBus.addLog("Response: ${res.bodyPreview.take(120)}")
                 }
                 lookupCandidates = res?.candidates.orEmpty()
+                    .filterNot { store.isAsrFunctionDead(it.first) }
                 if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
-                    if (lookupCandidates.isEmpty()) {
+                    if (lookupCandidates.isEmpty() && store.asrFunctionId.isBlank()) {
                         stopSession("No ASR function found. Tap Refresh function ID in Settings.")
                         return
                     }
@@ -237,24 +244,35 @@ class AgentService : Service() {
                 asrFunctionId = res.id!!
                 asrFunctionName = res.name.orEmpty()
                 lookupCandidates = res.candidates
+                    .filterNot { store.isAsrFunctionDead(it.first) }
                 store.asrFunctionId = res.id
                 store.asrFunctionName = res.name.orEmpty()
                 AgentBus.addLog("ASR function: ${res.name} (${res.id})")
             }
         }
 
+        // Candidate queue: use the fresh lookup list as the source of truth.
+        // No hardcoded fallback ids are appended. If lookup returned none, use the
+        // saved id (if present and not dead), then fall back to Android SpeechRecognizer.
         val candidateQueue = ArrayDeque<Pair<String, String>>()
         if (lookupCandidates.isNotEmpty()) {
-            candidateQueue.addAll(lookupCandidates)
-        } else if (asrFunctionId.isNotBlank() && asrFunctionId != SettingsStore.STALE_ASR_FUNCTION) {
+            for (c in lookupCandidates) {
+                val (cid, cname) = c
+                if (cname.contains("streaming", true)) {
+                    AgentBus.addLog("Skipping streaming-only model: $cname | $cid")
+                    continue
+                }
+                if (store.isAsrFunctionDead(cid)) continue
+                if (candidateQueue.none { it.first == cid }) candidateQueue.add(cid to cname)
+            }
+        } else if (asrFunctionId.isNotBlank() &&
+            asrFunctionId != SettingsStore.STALE_ASR_FUNCTION &&
+            !store.isAsrFunctionDead(asrFunctionId)
+        ) {
             candidateQueue.add(asrFunctionId to (asrFunctionName.ifBlank { asrFunctionId }))
         }
-        for (fb in com.nimdroid.nvidia.NvidiaFunctionLookup.FALLBACK_IDS) {
-            if (candidateQueue.none { it.first == fb.first }) candidateQueue.add(fb)
-        }
         if (candidateQueue.isEmpty()) {
-            stopSession("No ASR function found. Tap Refresh function ID in Settings.")
-            return
+            AgentBus.addLog("No NVIDIA candidates; using Android SpeechRecognizer")
         }
 
         var currentAsr: com.nimdroid.nvidia.RivaAsrClient? = null
@@ -265,18 +283,27 @@ class AgentService : Service() {
             asrFunctionName = name
             store.asrFunctionId = id
             store.asrFunctionName = name
-            AgentBus.addLog("ASR using: $name | $id | language=${store.language}")
+            AgentBus.addLog("ASR using: $name | $id | language=${store.language} -> language_code=${currentAsr?.languageCode}")
         }
 
-        val first = candidateQueue.removeFirst()
-        openAsr(first.first, first.second)
+        if (candidateQueue.isNotEmpty()) {
+            val first = candidateQueue.removeFirst()
+            openAsr(first.first, first.second)
+        }
 
         val chat = NimChatClient(store.apiKey, store.visionModel)
         val history = mutableListOf<String>()
         var actions = 0
         var consecutiveErrors = 0
-        var useAndroid = false
+        var useAndroid = candidateQueue.isEmpty() && currentAsr == null
+        if (useAndroid) {
+            audio?.stop()
+            audio = null
+        }
         val androidAsr = com.nimdroid.audio.AndroidSpeechRecognizerHelper(this)
+
+        // Number of NVIDIA candidates that failed in a row within one utterance.
+        var nvidiaFailuresInARow = 0
 
         try {
             runAgent_loop@ while (currentCoroutineContext().isActive) {
@@ -298,39 +325,108 @@ class AgentService : Service() {
                     }
                     if (pcm == null) continue@runAgent_loop
                     AgentBus.state.value = AgentState.TRANSCRIBING
+                    // Log audio length before the call.
+                    val audioMs = pcm.size / 32
+                    AgentBus.addLog("ASR audio: ${pcm.size} bytes, ${audioMs} ms")
                     var text: String? = null
-                    transcribeLoop@ for (candidateTry in 0..10) {
+                    transcribeLoop@ while (true) {
+                        if (currentAsr == null) {
+                            // No NVIDIA candidate left; switch to Android.
+                            AgentBus.addLog("ASR failed on all candidates, switched to Android")
+                            currentAsr?.close()
+                            currentAsr = null
+                            audio?.stop()
+                            audio = null
+                            useAndroid = true
+                            text = null
+                            break@transcribeLoop
+                        }
                         var ok = false
                         var resultText = ""
-                        for (retry in 0..2) {
+                        var deadlineRetried = false
+                        var internalRetries = 0
+                        retryLoop@ while (true) {
                             try {
                                 resultText = currentAsr!!.transcribe(pcm)
                                 ok = true
-                                break
+                                break@retryLoop
                             } catch (e: Exception) {
                                 val msg = e.message.orEmpty()
                                 AgentBus.addLog("ASR error: ${msg.take(100)}")
                                 ErrorReporter.record("ASR", msg, e)
-                                if (retry < 2 && (msg.contains("INTERNAL", true) || msg.contains("UNAVAILABLE", true))) {
-                                    delay(500)
-                                    continue
+
+                                // NOT_FOUND: skip immediately, mark dead, remove from saved list.
+                                if (msg.contains("NOT_FOUND", true)) {
+                                    val deadId = currentAsr.let { asrFunctionId }
+                                    store.markAsrFunctionDead(deadId)
+                                    candidateQueue.removeAll { it.first == deadId }
+                                    if (store.asrFunctionId == deadId) {
+                                        store.asrFunctionId = ""
+                                        store.asrFunctionName = ""
+                                    }
+                                    AgentBus.addLog("ASR model not found; marked dead: $deadId")
+                                    break@retryLoop
                                 }
-                                break
+
+                                // DEADLINE_EXCEEDED: retry the same model once.
+                                if (msg.contains("DEADLINE_EXCEEDED", true)) {
+                                    if (!deadlineRetried) {
+                                        deadlineRetried = true
+                                        AgentBus.addLog("ASR deadline exceeded; retrying same model")
+                                        delay(500)
+                                        continue@retryLoop
+                                    }
+                                    break@retryLoop
+                                }
+
+                                // INTERNAL / UNAVAILABLE: retry up to two times.
+                                if (msg.contains("INTERNAL", true) || msg.contains("UNAVAILABLE", true)) {
+                                    if (internalRetries < 2) {
+                                        internalRetries++
+                                        delay(500)
+                                        continue@retryLoop
+                                    }
+                                    break@retryLoop
+                                }
+
+                                // Other errors: no retry.
+                                break@retryLoop
                             }
                         }
+
                         if (ok) {
                             text = resultText
+                            nvidiaFailuresInARow = 0
                             break@transcribeLoop
                         }
-                        consecutiveErrors++
-                        if (candidateQueue.isNotEmpty()) {
-                            val (nid, nname) = candidateQueue.removeFirst()
-                            AgentBus.addLog("ASR failed; trying next model: $nname | $nid")
-                            openAsr(nid, nname)
-                            delay(300)
-                            continue@transcribeLoop
+
+                        // Candidate failed. Decide next step.
+                        nvidiaFailuresInARow++
+                        if (nvidiaFailuresInARow >= 2) {
+                            AgentBus.addLog("ASR failed on all candidates, switched to Android")
+                            currentAsr?.close()
+                            currentAsr = null
+                            audio?.stop()
+                            audio = null
+                            useAndroid = true
+                            text = null
+                            break@transcribeLoop
                         }
-                        AgentBus.addLog("NVIDIA ASR unavailable; switching to Android SpeechRecognizer")
+                        if (candidateQueue.isNotEmpty()) {
+                            // skip dead ids
+                            while (candidateQueue.isNotEmpty() && store.isAsrFunctionDead(candidateQueue.first().first)) {
+                                candidateQueue.removeFirst()
+                            }
+                            if (candidateQueue.isNotEmpty()) {
+                                val (nid, nname) = candidateQueue.removeFirst()
+                                AgentBus.addLog("ASR failed; trying next model: $nname | $nid")
+                                openAsr(nid, nname)
+                                delay(300)
+                                continue@transcribeLoop
+                            }
+                        }
+                        // No more candidates -> switch to Android.
+                        AgentBus.addLog("ASR failed on all candidates, switched to Android")
                         currentAsr?.close()
                         currentAsr = null
                         audio?.stop()
@@ -342,6 +438,9 @@ class AgentService : Service() {
                     if (useAndroid && text == null) {
                         continue@runAgent_loop
                     }
+                    if (text != null) {
+                        AgentBus.addLog("ASR result: ${text.take(120)}")
+                    }
                     text ?: continue@runAgent_loop
                 }
 
@@ -352,7 +451,7 @@ class AgentService : Service() {
 
                 if (needsConfirmation(transcript)) {
                     speaker?.speak("This step can change or delete something. Say yes to continue.")
-                    val confirmText = if (useAndroid) {
+                    val confirmText = if (useAndroid || currentAsr == null) {
                         try {
                             androidAsr.listenOnce(store.language)
                         } catch (_: Exception) {

@@ -15,14 +15,14 @@ import java.util.concurrent.TimeUnit
  * The audio is raw 16 kHz mono PCM (LINEAR_PCM), not a WAV container.
  */
 class RivaAsrClient(
-    apiKey: String,
+    private val apiKey: String,
     functionId: String,
     hostSetting: String,
     language: String
 ) {
     private val channel: ManagedChannel
     private val stub: RivaSpeechRecognitionGrpc.RivaSpeechRecognitionBlockingStub
-    private val languageCode: String = when (language) {
+    val languageCode: String = when (language) {
         "ar" -> "ar"
         "en" -> "en"
         "fr" -> "fr"
@@ -45,7 +45,7 @@ class RivaAsrClient(
             )
         }
         stub = RivaSpeechRecognitionGrpc.newBlockingStub(channel)
-            .withDeadlineAfter(30, TimeUnit.SECONDS)
+            .withDeadlineAfter(60, TimeUnit.SECONDS)
             .withInterceptors(MetadataUtils.newAttachHeadersInterceptor(headers))
     }
 

@@ -45,6 +45,19 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_ASR_FUNCTION_NAME, "").orEmpty()
         set(value) = prefs.edit().putString(KEY_ASR_FUNCTION_NAME, value.trim()).apply()
 
+    /** Function ids that returned NOT_FOUND; never tried again. */
+    var deadAsrFunctionIds: Set<String>
+        get() = prefs.getStringSet(KEY_DEAD_ASR, emptySet()) ?: emptySet()
+        set(value) = prefs.edit().putStringSet(KEY_DEAD_ASR, value).apply()
+
+    fun markAsrFunctionDead(id: String) {
+        if (id.isBlank()) return
+        val cur = deadAsrFunctionIds.toMutableSet()
+        if (cur.add(id.trim())) deadAsrFunctionIds = cur
+    }
+
+    fun isAsrFunctionDead(id: String): Boolean = id.trim() in deadAsrFunctionIds
+
     var asrHost: String
         get() = prefs.getString(KEY_ASR_HOST, DEFAULT_ASR_HOST)!!.ifBlank { DEFAULT_ASR_HOST }
         set(value) = prefs.edit().putString(KEY_ASR_HOST, value.trim()).apply()
@@ -70,6 +83,7 @@ class SettingsStore(context: Context) {
         private const val KEY_VISION_MODEL = "vision_model"
         private const val KEY_ASR_FUNCTION = "asr_function_id"
         private const val KEY_ASR_FUNCTION_NAME = "asr_function_name"
+        private const val KEY_DEAD_ASR = "dead_asr_function_ids"
         private const val KEY_ASR_HOST = "asr_host"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_MINIMIZE = "minimize"

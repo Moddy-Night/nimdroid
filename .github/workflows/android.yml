@@ -103,7 +103,7 @@ jobs:
           name: Nimdroid release build
           body: |
             Automatic signed release APK from the latest main branch.
-            Version 0.4.0 (versionCode 8). Signed with the release key.
+            Version 0.4.1 (versionCode 9). Signed with the release key.
             Install over previous release builds without uninstalling.
           files: app/build/outputs/apk/release/app-release.apk
           make_latest: true
