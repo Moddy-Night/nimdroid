@@ -14,6 +14,7 @@ and no 3D avatar.
 - Voice in: Whisper large-v3 on NVIDIA Cloud Functions (gRPC)
 - Eyes and brain: `nvidia/nemotron-nano-12b-v2-vl` on `integrate.api.nvidia.com`
 - Voice out: Android TextToSpeech (Arabic, English, French)
+- Optional 3D mascot in the overlay: OpenGL ES 3.0, procedural geometry, GLSL
 - No backend. No account. The key stays on the phone.
 
 ## Install
@@ -62,6 +63,23 @@ screen resolution. The app scales them to real pixels.
 
 A typical turn takes 4 to 7 seconds. Most of the time is network latency and the
 vision model.
+
+## The 3D character
+
+The floating overlay can show a small cartoon mascot above the status pill:
+
+- **Listening**: head turns slowly, the glow ring pulses, eyes are green.
+- **Thinking**: head tilts, eyes look up, colour turns amber.
+- **Acting**: short nod, violet glow.
+- **Speaking**: mouth opens with the voice, small nods, cyan glow.
+
+It is drawn with OpenGL ES 3.0 and GLSL shaders. All shapes are made in code
+(spheres and a ring); there are no model files and no textures. It runs at about
+30 frames per second and stops when the session stops.
+
+Settings has a **3D character** switch. It is on by default. Turn it off to use
+only the text pill. The character is also skipped when the phone does not report
+OpenGL ES 3.0, or when the first frame does not appear in 2.5 seconds.
 
 ## NVIDIA endpoints used
 
@@ -131,6 +149,7 @@ app/src/main/java/com/nimdroid/
   nvidia/RivaAsrClient.kt      Whisper gRPC
   nvidia/NimChatClient.kt      Vision model and JSON action
   speak/Speaker.kt             Android TTS
+  overlay/CharacterView.kt     3D mascot (OpenGL ES 3.0, GLSL)
   data/SettingsStore.kt        Encrypted settings
   agent/                       Action model and shared state
 app/src/main/proto/            Reduced Riva ASR protocol (MIT)
