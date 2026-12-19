@@ -6,13 +6,13 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.projection.MediaProjectionManager
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.view.accessibility.AccessibilityManager
 import android.widget.Toast
 import androidx.activity.ComponentActivity
-import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.background
@@ -53,7 +53,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -136,7 +135,7 @@ private fun NimdroidApp(activity: ComponentActivity) {
         onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
-    val projectionLauncher = rememberLauncherForActivityResult(
+    val projectionLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val data = result.data
@@ -148,14 +147,14 @@ private fun NimdroidApp(activity: ComponentActivity) {
         }
     }
 
-    val micLauncher = rememberLauncherForActivityResult(
+    val micLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         micGranted = granted
         if (!granted) toast(context, "Microphone permission is needed")
     }
 
-    val notificationsLauncher = rememberLauncherForActivityResult(
+    val notificationsLauncher = androidx.activity.compose.rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted -> notificationsGranted = granted }
 
@@ -228,7 +227,7 @@ private fun SessionScreen(
     onSettings: () -> Unit,
     onAccessibilityClick: () -> Unit
 ) {
-    val context = LocalContext.current
+    val context = androidx.compose.ui.platform.LocalContext.current
     val active by AgentBus.sessionActive.collectAsState()
     val state by AgentBus.state.collectAsState()
     val transcript by AgentBus.transcript.collectAsState()
@@ -461,6 +460,7 @@ private fun SettingsScreen(
     var host by remember { mutableStateOf(store.asrHost) }
     var language by remember { mutableStateOf(store.language) }
     var minimize by remember { mutableStateOf(store.minimizeAfterStart) }
+    var character3d by remember { mutableStateOf(store.character3d) }
 
     Column(
         modifier = Modifier
@@ -555,6 +555,22 @@ private fun SettingsScreen(
             Switch(checked = minimize, onCheckedChange = { minimize = it })
         }
 
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(Modifier.weight(1f)) {
+                Text("3D character", fontSize = 15.sp)
+                Text(
+                    "Floating mascot in the overlay. Falls back to the text pill if the phone cannot render it.",
+                    fontSize = 11.sp,
+                    color = MaterialTheme.colorScheme.secondary
+                )
+            }
+            Switch(checked = character3d, onCheckedChange = { character3d = it })
+        }
+
         Button(
             onClick = {
                 store.apiKey = apiKey
@@ -563,6 +579,7 @@ private fun SettingsScreen(
                 store.asrHost = host
                 store.language = language
                 store.minimizeAfterStart = minimize
+                store.character3d = character3d
                 onClose()
             },
             modifier = Modifier
