@@ -20,6 +20,7 @@ import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
 import android.media.AudioManager
+import android.speech.SpeechRecognizer
 import android.view.WindowManager
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -167,12 +168,21 @@ class AgentService : Service() {
         projection?.registerCallback(projectionCallback, android.os.Handler(mainLooper))
 
         capture = ScreenCapture(this, projection!!, bounds.width(), bounds.height()).also { it.start() }
-        audio = AudioCapture().also {
-            if (!it.start()) {
-                stopSession("Could not start the microphone")
-                return
+
+        val androidAvailable = SpeechRecognizer.isRecognitionAvailable(this)
+        if (androidAvailable) {
+            // Android SpeechRecognizer captures the mic itself; do not run AudioCapture.
+            audio = null
+            AgentBus.addLog("Android SpeechRecognizer available; using it as fast path")
+        } else {
+            audio = AudioCapture().also {
+                if (!it.start()) {
+                    stopSession("Could not start the microphone")
+                    return
+                }
             }
         }
+
         speaker = Speaker(this).also { it.setLanguage(SettingsStore(this).language) }
 
         wakeLock = getSystemService(PowerManager::class.java)
@@ -206,6 +216,10 @@ class AgentService : Service() {
 
     private suspend fun runAgent() {
         val store = SettingsStore(this)
+        val androidAsr = com.nimdroid.audio.AndroidSpeechRecognizerHelper(this)
+        val androidAvailable = androidAsr.isAvailable()
+
+        // Resolve the ASR function id at runtime; NVIDIA rotates these ids per release.
         var asrFunctionId = store.asrFunctionId
         var asrFunctionName = store.asrFunctionName
         var lookupCandidates: List<Pair<String, String>> = emptyList()
@@ -235,12 +249,6 @@ class AgentService : Service() {
                 }
                 lookupCandidates = res?.candidates.orEmpty()
                     .filterNot { store.isAsrFunctionDead(it.first) }
-                if (asrFunctionId.isBlank() || asrFunctionId == SettingsStore.STALE_ASR_FUNCTION) {
-                    if (lookupCandidates.isEmpty() && store.asrFunctionId.isBlank()) {
-                        stopSession("No ASR function found. Tap Refresh function ID in Settings.")
-                        return
-                    }
-                }
             } else {
                 asrFunctionId = res.id!!
                 asrFunctionName = res.name.orEmpty()
@@ -273,6 +281,14 @@ class AgentService : Service() {
             AgentBus.addLog("No NVIDIA candidates; using Android SpeechRecognizer")
         }
 
+        // Android is the immediate fast path when available.
+        var useAndroid = androidAvailable
+        if (androidAvailable) {
+            AgentBus.addLog("NVIDIA ASR down, using Android only")
+            audio?.stop()
+            audio = null
+        }
+
         var currentAsr: com.nimdroid.nvidia.RivaAsrClient? = null
         fun openAsr(id: String, name: String) {
             currentAsr?.close()
@@ -284,7 +300,7 @@ class AgentService : Service() {
             AgentBus.addLog("ASR using: $name | $id | language=${store.language} -> language_code=${currentAsr?.languageCode}")
         }
 
-        if (candidateQueue.isNotEmpty()) {
+        if (!useAndroid && candidateQueue.isNotEmpty()) {
             val first = candidateQueue.removeFirst()
             openAsr(first.first, first.second)
         }
@@ -293,26 +309,20 @@ class AgentService : Service() {
         val history = mutableListOf<String>()
         var actions = 0
         var consecutiveErrors = 0
-        var useAndroid = candidateQueue.isEmpty() && currentAsr == null
-        if (useAndroid) {
-            audio?.stop()
-            audio = null
-        }
-        val androidAsr = com.nimdroid.audio.AndroidSpeechRecognizerHelper(this)
 
         var nvidiaFailuresInARow = 0
 
         try {
             runAgent_loop@ while (currentCoroutineContext().isActive) {
-                var frameDeferred: kotlinx.coroutines.Deferred<com.nimdroid.capture.ScreenCapture.Frame?>? = null
-                val transcript: String = if (useAndroid) {
+                if (useAndroid) {
                     AgentBus.state.value = AgentState.LISTENING
                     AgentBus.partialTranscript.value = ""
-                    try {
+                    val transcript = try {
                         androidAsr.listenOnce(
                             store.language,
                             onPartial = { partial ->
                                 AgentBus.partialTranscript.value = partial
+                                AgentBus.addLog("Android live: $partial")
                             },
                             earlyFinal = { partial ->
                                 FastCommandParser.parse(partial, this@AgentService) is FastCommandParser.Command.OpenApp
@@ -323,110 +333,127 @@ class AgentService : Service() {
                         ErrorReporter.record("ASR", e.message ?: "Android ASR failed", e)
                         ""
                     }
-                } else {
-                    AgentBus.state.value = AgentState.LISTENING
-                    val pcm = try {
-                        withTimeoutOrNull(120_000) { audio?.nextUtterance() }
-                    } catch (_: Exception) {
-                        null
+                    AgentBus.addLog("Android final: ${transcript.take(120)}")
+                    AgentBus.partialTranscript.value = ""
+
+                    if (transcript.isBlank()) {
+                        delay(300)
+                        continue@runAgent_loop
                     }
-                    if (pcm == null) continue@runAgent_loop
-                    AgentBus.state.value = AgentState.TRANSCRIBING
-                    val audioMs = pcm.size / 32
-                    AgentBus.addLog("ASR audio: ${pcm.size} bytes, ${audioMs} ms")
-                    frameDeferred = scope.async(kotlinx.coroutines.Dispatchers.Default) {
-                        capture?.awaitFrame(1200)
+                    consecutiveErrors = 0
+                    AgentBus.transcript.value = transcript
+                    AgentBus.addLog("Heard: ${transcript.take(80)}")
+
+                    val fastCmd = FastCommandParser.parse(transcript, this@AgentService)
+                    if (fastCmd != null) {
+                        AgentBus.addLog("Fast command: ${fastCommandName(fastCmd)}")
+                        executeFastCommand(fastCmd)
+                        speaker?.speak("تم")
+                        AgentBus.partialTranscript.value = ""
+                        delay(200)
+                        continue@runAgent_loop
                     }
-                    var text: String? = null
-                    transcribeLoop@ while (true) {
-                        if (currentAsr == null) {
-                            AgentBus.addLog("ASR failed on all candidates, switched to Android")
-                            currentAsr?.close()
-                            currentAsr = null
-                            audio?.stop()
-                            audio = null
-                            useAndroid = true
-                            text = null
-                            break@transcribeLoop
+
+                    if (needsConfirmation(transcript)) {
+                        speaker?.speak("This step can change or delete something. Say yes to continue.")
+                        val confirmText = try {
+                            androidAsr.listenOnce(store.language)
+                        } catch (_: Exception) {
+                            ""
                         }
-                        var ok = false
-                        var resultText = ""
-                        var deadlineRetried = false
-                        var internalRetries = 0
-                        retryLoop@ while (true) {
-                            try {
-                                resultText = currentAsr!!.transcribe(pcm)
-                                ok = true
-                                break@retryLoop
-                            } catch (e: Exception) {
-                                val msg = e.message.orEmpty()
-                                AgentBus.addLog("ASR error: ${msg.take(100)}")
-                                ErrorReporter.record("ASR", msg, e)
-
-                                if (msg.contains("NOT_FOUND", true)) {
-                                    val deadId = asrFunctionId
-                                    store.markAsrFunctionDead(deadId)
-                                    candidateQueue.removeAll { it.first == deadId }
-                                    if (store.asrFunctionId == deadId) {
-                                        store.asrFunctionId = ""
-                                        store.asrFunctionName = ""
-                                    }
-                                    AgentBus.addLog("ASR model not found; marked dead: $deadId")
-                                    break@retryLoop
-                                }
-
-                                if (msg.contains("DEADLINE_EXCEEDED", true)) {
-                                    if (!deadlineRetried) {
-                                        deadlineRetried = true
-                                        AgentBus.addLog("ASR deadline exceeded; retrying same model")
-                                        delay(500)
-                                        continue@retryLoop
-                                    }
-                                    break@retryLoop
-                                }
-
-                                if (msg.contains("INTERNAL", true) || msg.contains("UNAVAILABLE", true)) {
-                                    if (internalRetries < 2) {
-                                        internalRetries++
-                                        delay(500)
-                                        continue@retryLoop
-                                    }
-                                    break@retryLoop
-                                }
-
-                                break@retryLoop
-                            }
+                        if (!isYes(confirmText)) {
+                            speaker?.speak("Cancelled.")
+                            AgentBus.addLog("Action cancelled by user")
+                            continue@runAgent_loop
                         }
+                    }
 
-                        if (ok) {
-                            text = resultText
-                            nvidiaFailuresInARow = 0
-                            break@transcribeLoop
-                        }
+                    val frame = capture?.awaitFrame(1200)
+                    if (frame == null) {
+                        AgentBus.addLog("No screen frame")
+                        delay(400)
+                        continue@runAgent_loop
+                    }
 
-                        nvidiaFailuresInARow++
-                        if (nvidiaFailuresInARow >= 2) {
-                            AgentBus.addLog("ASR failed on all candidates, switched to Android")
-                            currentAsr?.close()
-                            currentAsr = null
-                            audio?.stop()
-                            audio = null
-                            useAndroid = true
-                            text = null
-                            break@transcribeLoop
+                    AgentBus.state.value = AgentState.THINKING
+                    val action = chat.decide(
+                        transcript = transcript,
+                        frame = frame,
+                        uiTree = NimAccessibilityService.instance?.screenSummary().orEmpty(),
+                        appPackage = NimAccessibilityService.instance?.currentPackage().orEmpty(),
+                        language = store.language,
+                        history = history.toList()
+                    )
+                    if (action == null) {
+                        consecutiveErrors++
+                        if (consecutiveErrors >= 3) break
+                        delay(300)
+                        continue@runAgent_loop
+                    }
+                    consecutiveErrors = 0
+                    AgentBus.lastAction.value = action.describe()
+
+                    if (action.type == "done") {
+                        if (action.say.isNotBlank()) {
+                            AgentBus.state.value = AgentState.SPEAKING
+                            speaker?.speak(action.say)
                         }
-                        if (candidateQueue.isNotEmpty()) {
-                            while (candidateQueue.isNotEmpty() && store.isAsrFunctionDead(candidateQueue.first().first)) {
-                                candidateQueue.removeFirst()
-                            }
-                            if (candidateQueue.isNotEmpty()) {
-                                val (nid, nname) = candidateQueue.removeFirst()
-                                AgentBus.addLog("ASR failed; trying next model: $nname | $nid")
-                                openAsr(nid, nname)
-                                delay(300)
-                                continue@transcribeLoop
-                            }
-                        }
+                        history.add("assistant: ${action.say}")
+                        continue@runAgent_loop
+                    }
+                    if (action.type == "wait") {
+                        delay(action.ms.coerceIn(200, 4000).toLong())
+                        continue@runAgent_loop
+                    }
+                    if (action.type == "speak") {
+                        speaker?.speak(action.say)
+                        continue@runAgent_loop
+                    }
+
+                    AgentBus.state.value = AgentState.ACTING
+                    val ok = try {
+                        NimAccessibilityService.instance?.execute(action) ?: false
+                    } catch (e: Exception) {
+                        AgentBus.addLog("Action error: ${e.message?.take(80)}")
+                        ErrorReporter.record("Action", e.message ?: "Action failed", e)
+                        false
+                    }
+                    AgentBus.addLog(if (ok) "Did: ${action.describe()}" else "Failed: ${action.describe()}")
+
+                    actions++
+                    delay(350)
+
+                    if (action.say.isNotBlank()) {
+                        AgentBus.state.value = AgentState.SPEAKING
+                        speaker?.speak(action.say)
+                    }
+                    history.add("user: ${transcript.take(100)} -> ${action.describe()}")
+
+                    if (actions >= MAX_ACTIONS) {
+                        stopSession("Action limit reached (30)")
+                        return
+                    }
+                    continue@runAgent_loop
+                }
+
+                // NVIDIA path (used only when Android recognizer is unavailable).
+                AgentBus.state.value = AgentState.LISTENING
+                val pcm = try {
+                    withTimeoutOrNull(120_000) { audio?.nextUtterance() }
+                } catch (_: Exception) {
+                    null
+                }
+                if (pcm == null) continue@runAgent_loop
+                AgentBus.state.value = AgentState.TRANSCRIBING
+                val audioMs = pcm.size / 32
+                AgentBus.addLog("ASR audio: ${pcm.size} bytes, ${audioMs} ms")
+                var frameDeferred: kotlinx.coroutines.Deferred<com.nimdroid.capture.ScreenCapture.Frame?>? = null
+                frameDeferred = scope.async(kotlinx.coroutines.Dispatchers.Default) {
+                    capture?.awaitFrame(1200)
+                }
+                var text: String? = null
+                transcribeLoop@ while (true) {
+                    if (currentAsr == null) {
                         AgentBus.addLog("ASR failed on all candidates, switched to Android")
                         currentAsr?.close()
                         currentAsr = null
@@ -436,51 +463,134 @@ class AgentService : Service() {
                         text = null
                         break@transcribeLoop
                     }
-                    if (useAndroid && text == null) {
-                        continue@runAgent_loop
+                    var ok = false
+                    var resultText = ""
+                    var deadlineRetried = false
+                    var internalRetries = 0
+                    retryLoop@ while (true) {
+                        try {
+                            resultText = currentAsr!!.transcribe(pcm)
+                            ok = true
+                            break@retryLoop
+                        } catch (e: Exception) {
+                            val msg = e.message.orEmpty()
+                            AgentBus.addLog("ASR error: ${msg.take(100)}")
+                            ErrorReporter.record("ASR", msg, e)
+
+                            val isServerFailure = msg.contains("failed to establish link to worker", true) ||
+                                msg.contains("NOT_FOUND", true) ||
+                                msg.contains("INTERNAL", true) ||
+                                msg.contains("UNAVAILABLE", true)
+
+                            if (msg.contains("NOT_FOUND", true)) {
+                                val deadId = asrFunctionId
+                                store.markAsrFunctionDead(deadId)
+                                candidateQueue.removeAll { it.first == deadId }
+                                if (store.asrFunctionId == deadId) {
+                                    store.asrFunctionId = ""
+                                    store.asrFunctionName = ""
+                                }
+                                AgentBus.addLog("ASR model not found; marked dead: $deadId")
+                                break@retryLoop
+                            }
+
+                            // Retry the same model once only for a client-side timeout.
+                            if (msg.contains("DEADLINE_EXCEEDED", true) && !isServerFailure) {
+                                if (!deadlineRetried) {
+                                    deadlineRetried = true
+                                    AgentBus.addLog("ASR deadline exceeded; retrying same model")
+                                    delay(500)
+                                    continue@retryLoop
+                                }
+                                break@retryLoop
+                            }
+
+                            // Server-side failures: do not retry the same model.
+                            if (isServerFailure) {
+                                break@retryLoop
+                            }
+
+                            if (msg.contains("INTERNAL", true) || msg.contains("UNAVAILABLE", true)) {
+                                // already handled as server failure above
+                            }
+
+                            break@retryLoop
+                        }
                     }
-                    if (text != null) {
-                        AgentBus.addLog("ASR result: ${text.take(120)}")
+
+                    if (ok) {
+                        text = resultText
+                        nvidiaFailuresInARow = 0
+                        break@transcribeLoop
                     }
-                    text ?: continue@runAgent_loop
+
+                    nvidiaFailuresInARow++
+                    if (nvidiaFailuresInARow >= 2) {
+                        AgentBus.addLog("NVIDIA ASR down, using Android only")
+                        currentAsr?.close()
+                        currentAsr = null
+                        audio?.stop()
+                        audio = null
+                        useAndroid = true
+                        text = null
+                        break@transcribeLoop
+                    }
+                    if (candidateQueue.isNotEmpty()) {
+                        while (candidateQueue.isNotEmpty() && store.isAsrFunctionDead(candidateQueue.first().first)) {
+                            candidateQueue.removeFirst()
+                        }
+                        if (candidateQueue.isNotEmpty()) {
+                            val (nid, nname) = candidateQueue.removeFirst()
+                            AgentBus.addLog("ASR failed; trying next model: $nname | $nid")
+                            openAsr(nid, nname)
+                            delay(300)
+                            continue@transcribeLoop
+                        }
+                    }
+                    AgentBus.addLog("NVIDIA ASR down, using Android only")
+                    currentAsr?.close()
+                    currentAsr = null
+                    audio?.stop()
+                    audio = null
+                    useAndroid = true
+                    text = null
+                    break@transcribeLoop
                 }
+                if (useAndroid && text == null) {
+                    continue@runAgent_loop
+                }
+                if (text != null) {
+                    AgentBus.addLog("ASR result: ${text.take(120)}")
+                }
+                text ?: continue@runAgent_loop
                 AgentBus.partialTranscript.value = ""
 
-                if (transcript.isBlank()) continue
+                if (text.isBlank()) continue@runAgent_loop
                 consecutiveErrors = 0
-                AgentBus.transcript.value = transcript
-                AgentBus.addLog("Heard: ${transcript.take(80)}")
+                AgentBus.transcript.value = text
+                AgentBus.addLog("Heard: ${text.take(80)}")
 
-                val fastCmd = FastCommandParser.parse(transcript, this@AgentService)
+                val fastCmd = FastCommandParser.parse(text, this@AgentService)
                 if (fastCmd != null) {
                     AgentBus.addLog("Fast command: ${fastCommandName(fastCmd)}")
                     executeFastCommand(fastCmd)
                     speaker?.speak("تم")
-                    AgentBus.partialTranscript.value = ""
                     delay(200)
                     continue@runAgent_loop
                 }
 
-                if (needsConfirmation(transcript)) {
+                if (needsConfirmation(text)) {
                     speaker?.speak("This step can change or delete something. Say yes to continue.")
                     val confirmText = if (useAndroid || currentAsr == null) {
-                        try {
-                            androidAsr.listenOnce(store.language)
-                        } catch (_: Exception) {
-                            ""
-                        }
+                        try { androidAsr.listenOnce(store.language) } catch (_: Exception) { "" }
                     } else {
                         val confirmPcm = withTimeoutOrNull(20_000) { audio?.nextUtterance() }
-                        if (confirmPcm == null) "" else try {
-                            currentAsr?.transcribe(confirmPcm).orEmpty()
-                        } catch (_: Exception) {
-                            ""
-                        }
+                        if (confirmPcm == null) "" else try { currentAsr?.transcribe(confirmPcm).orEmpty() } catch (_: Exception) { "" }
                     }
                     if (!isYes(confirmText)) {
                         speaker?.speak("Cancelled.")
                         AgentBus.addLog("Action cancelled by user")
-                        continue
+                        continue@runAgent_loop
                     }
                 }
 
@@ -488,12 +598,12 @@ class AgentService : Service() {
                 if (frame == null) {
                     AgentBus.addLog("No screen frame")
                     delay(400)
-                    continue
+                    continue@runAgent_loop
                 }
 
                 AgentBus.state.value = AgentState.THINKING
                 val action = chat.decide(
-                    transcript = transcript,
+                    transcript = text,
                     frame = frame,
                     uiTree = NimAccessibilityService.instance?.screenSummary().orEmpty(),
                     appPackage = NimAccessibilityService.instance?.currentPackage().orEmpty(),
@@ -504,7 +614,7 @@ class AgentService : Service() {
                     consecutiveErrors++
                     if (consecutiveErrors >= 3) break
                     delay(300)
-                    continue
+                    continue@runAgent_loop
                 }
                 consecutiveErrors = 0
                 AgentBus.lastAction.value = action.describe()
@@ -515,15 +625,15 @@ class AgentService : Service() {
                         speaker?.speak(action.say)
                     }
                     history.add("assistant: ${action.say}")
-                    continue
+                    continue@runAgent_loop
                 }
                 if (action.type == "wait") {
                     delay(action.ms.coerceIn(200, 4000).toLong())
-                    continue
+                    continue@runAgent_loop
                 }
                 if (action.type == "speak") {
                     speaker?.speak(action.say)
-                    continue
+                    continue@runAgent_loop
                 }
 
                 AgentBus.state.value = AgentState.ACTING
@@ -543,7 +653,7 @@ class AgentService : Service() {
                     AgentBus.state.value = AgentState.SPEAKING
                     speaker?.speak(action.say)
                 }
-                history.add("user: ${transcript.take(100)} -> ${action.describe()}")
+                history.add("user: ${text.take(100)} -> ${action.describe()}")
 
                 if (actions >= MAX_ACTIONS) {
                     stopSession("Action limit reached (30)")
