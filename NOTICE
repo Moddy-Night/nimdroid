@@ -4,7 +4,10 @@ Licensed under the MIT License. See LICENSE.
 
 This project is an independent prototype inspired by Joyride
 (https://github.com/fundotinc/joyride), Copyright fun.inc, MIT License.
-No Joyride source code is included. The 3D avatar and OpenGL renderer are not used.
+No Joyride source code is included. The 3D mascot in
+app/src/main/java/com/nimdroid/overlay/CharacterView.kt is original code written for
+Nimdroid; Joyride was used only as a visual reference. Its 3D avatar and OpenGL
+renderer are not copied or reused.
 
 The protocol definition in app/src/main/proto is a reduced copy of the NVIDIA Riva
 protocol files from https://github.com/nvidia-riva/common, Copyright (c) 2022
