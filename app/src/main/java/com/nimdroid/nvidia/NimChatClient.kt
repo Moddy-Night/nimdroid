@@ -3,6 +3,7 @@ package com.nimdroid.nvidia
 import android.util.Base64
 import com.nimdroid.agent.AgentAction
 import com.nimdroid.agent.AgentBus
+import com.nimdroid.debug.ErrorReporter
 import com.nimdroid.capture.ScreenCapture
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
@@ -11,6 +12,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.addJsonObject
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.put
@@ -98,6 +100,7 @@ class NimChatClient(
                 val body = response.body?.string().orEmpty()
                 if (!response.isSuccessful) {
                     AgentBus.addLog("NIM HTTP ${response.code}: ${body.take(120)}")
+                    ErrorReporter.record("NVIDIA API", "HTTP ${response.code}: ${body.take(200)}")
                     return@withContext null
                 }
                 val content = extractContent(body) ?: run {
@@ -115,6 +118,7 @@ class NimChatClient(
             }
         } catch (e: Exception) {
             AgentBus.addLog("NIM error: ${e.message?.take(80)}")
+            ErrorReporter.record("NVIDIA API", e.message ?: "request failed", e)
             null
         }
     }
