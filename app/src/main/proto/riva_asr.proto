@@ -1,0 +1,46 @@
+// Minimal subset of the NVIDIA Riva ASR protocol.
+// Source: https://github.com/nvidia-riva/common (MIT, Copyright (c) 2022 NVIDIA CORPORATION).
+// Only the fields used by Nimdroid are kept. Field numbers match the original.
+syntax = "proto3";
+
+package nvidia.riva.asr;
+
+option java_package = "com.nimdroid.riva.asr";
+option java_multiple_files = true;
+
+import "riva_audio.proto";
+
+service RivaSpeechRecognition {
+  rpc Recognize(RecognizeRequest) returns (RecognizeResponse) {}
+}
+
+message RecognizeRequest {
+  RecognitionConfig config = 1;
+  bytes audio = 2;
+}
+
+message RecognitionConfig {
+  nvidia.riva.AudioEncoding encoding = 1;
+  int32 sample_rate_hertz = 2;
+  string language_code = 3;
+  int32 max_alternatives = 4;
+  bool profanity_filter = 5;
+  int32 audio_channel_count = 7;
+  bool enable_word_time_offsets = 8;
+  bool enable_automatic_punctuation = 11;
+}
+
+message RecognizeResponse {
+  repeated SpeechRecognitionResult results = 1;
+}
+
+message SpeechRecognitionResult {
+  repeated SpeechRecognitionAlternative alternatives = 1;
+  int32 channel_tag = 2;
+  float audio_processed = 3;
+}
+
+message SpeechRecognitionAlternative {
+  string transcript = 1;
+  float confidence = 2;
+}
