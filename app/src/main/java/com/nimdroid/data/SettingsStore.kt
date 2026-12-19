@@ -40,6 +40,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getString(KEY_ASR_FUNCTION, DEFAULT_ASR_FUNCTION)!!.ifBlank { DEFAULT_ASR_FUNCTION }
         set(value) = prefs.edit().putString(KEY_ASR_FUNCTION, value.trim()).apply()
 
+    /** Cached model name returned by the last successful function lookup. */
+    var asrFunctionName: String
+        get() = prefs.getString(KEY_ASR_FUNCTION_NAME, "").orEmpty()
+        set(value) = prefs.edit().putString(KEY_ASR_FUNCTION_NAME, value.trim()).apply()
+
     var asrHost: String
         get() = prefs.getString(KEY_ASR_HOST, DEFAULT_ASR_HOST)!!.ifBlank { DEFAULT_ASR_HOST }
         set(value) = prefs.edit().putString(KEY_ASR_HOST, value.trim()).apply()
@@ -64,14 +69,16 @@ class SettingsStore(context: Context) {
         private const val KEY_API_KEY = "api_key"
         private const val KEY_VISION_MODEL = "vision_model"
         private const val KEY_ASR_FUNCTION = "asr_function_id"
+        private const val KEY_ASR_FUNCTION_NAME = "asr_function_name"
         private const val KEY_ASR_HOST = "asr_host"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_MINIMIZE = "minimize"
         private const val KEY_CHARACTER_3D = "character_3d"
 
         const val DEFAULT_VISION_MODEL = "nvidia/nemotron-nano-12b-v2-vl"
-        // Whisper large-v3, NVIDIA Cloud Functions, from the official build.nvidia.com page.
-        const val DEFAULT_ASR_FUNCTION = "b702f636-f60c-4a3d-a6f4-f3568c13bd7d"
+        // Resolved at runtime via NvidiaFunctionLookup; left empty so a stale id is never used.
+        const val DEFAULT_ASR_FUNCTION = ""
+        const val STALE_ASR_FUNCTION = "b702f636-f60c-4a3d-a6f4-f3568c13bd7d"
         const val DEFAULT_ASR_HOST = "grpc.nvcf.nvidia.com:443"
     }
 }
