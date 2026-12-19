@@ -1,0 +1,14 @@
+Nimdroid
+Copyright (c) 2026 Slimane Abaziz
+Licensed under the MIT License. See LICENSE.
+
+This project is an independent prototype inspired by Joyride
+(https://github.com/fundotinc/joyride), Copyright fun.inc, MIT License.
+No Joyride source code is included. The 3D avatar and OpenGL renderer are not used.
+
+The protocol definition in app/src/main/proto is a reduced copy of the NVIDIA Riva
+protocol files from https://github.com/nvidia-riva/common, Copyright (c) 2022
+NVIDIA CORPORATION, MIT License. Only the fields used here are kept.
+
+Model names, endpoints and service behaviour belong to NVIDIA. See the NVIDIA API
+Trial Terms of Service for the hosted API.
