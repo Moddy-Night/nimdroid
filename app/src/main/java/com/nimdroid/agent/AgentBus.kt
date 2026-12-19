@@ -12,7 +12,7 @@ enum class AgentState {
     ERROR
 }
 
-/** Small process-wide bus so the activity, the service and the overlay show the same state. */
+/** Small process-wide bus so the activity, the service and the overlay can show the same state. */
 object AgentBus {
     val state = MutableStateFlow(AgentState.IDLE)
     val sessionActive = MutableStateFlow(false)
@@ -26,7 +26,7 @@ object AgentBus {
 
     fun addLog(line: String) {
         val stamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
-        log.value = (log.value + "$stamp  $line").takeLast(30)
+        log.value = (log.value + "$stamp  $line").takeLast(50)
     }
 
     fun reset() {
