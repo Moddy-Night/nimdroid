@@ -53,6 +53,11 @@ class SettingsStore(context: Context) {
         get() = prefs.getBoolean(KEY_MINIMIZE, true)
         set(value) = prefs.edit().putBoolean(KEY_MINIMIZE, value).apply()
 
+    /** Draw the 3D mascot in the overlay. Falls back to the text pill when it is off or unsupported. */
+    var character3d: Boolean
+        get() = prefs.getBoolean(KEY_CHARACTER_3D, true)
+        set(value) = prefs.edit().putBoolean(KEY_CHARACTER_3D, value).apply()
+
     companion object {
         private const val FILE = "nimdroid_settings"
         private const val KEY_ONBOARDING = "onboarding_done"
@@ -62,6 +67,7 @@ class SettingsStore(context: Context) {
         private const val KEY_ASR_HOST = "asr_host"
         private const val KEY_LANGUAGE = "language"
         private const val KEY_MINIMIZE = "minimize"
+        private const val KEY_CHARACTER_3D = "character_3d"
 
         const val DEFAULT_VISION_MODEL = "nvidia/nemotron-nano-12b-v2-vl"
         // Whisper large-v3, NVIDIA Cloud Functions, from the official build.nvidia.com page.
