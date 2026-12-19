@@ -13,6 +13,7 @@ import android.os.Looper
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -21,12 +22,16 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import com.nimdroid.agent.AgentAction
 import com.nimdroid.agent.AgentBus
+import com.nimdroid.agent.AgentState
+import com.nimdroid.data.SettingsStore
+import com.nimdroid.overlay.CharacterView
 import java.util.ArrayDeque
 
 class NimAccessibilityService : AccessibilityService() {
 
     private var overlay: View? = null
     private var overlayLabel: TextView? = null
+    private var characterView: CharacterView? = null
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onServiceConnected() {
@@ -42,6 +47,8 @@ class NimAccessibilityService : AccessibilityService() {
         if (instance === this) instance = null
         super.onDestroy()
     }
+
+    // ---------------------------------------------------------------- screen read
 
     /** Short text form of the visible UI tree, with coordinates normalized to 0..1000. */
     fun screenSummary(): String {
@@ -83,6 +90,8 @@ class NimAccessibilityService : AccessibilityService() {
     }
 
     fun currentPackage(): String = rootInActiveWindow?.packageName?.toString().orEmpty()
+
+    // ---------------------------------------------------------------- actions
 
     fun execute(action: AgentAction): Boolean {
         val bounds = getSystemService(WindowManager::class.java).currentWindowMetrics.bounds
@@ -148,10 +157,44 @@ class NimAccessibilityService : AccessibilityService() {
         return focused.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
     }
 
+    // ---------------------------------------------------------------- overlay
+
     fun showOverlay() {
         if (overlay != null) return
         val wm = getSystemService(WindowManager::class.java) ?: return
+
+        // Vertical container: character on top, text pill below.
         val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+        }
+
+        val settings = SettingsStore(this)
+        if (settings.character3d && CharacterView.isSupported(this)) {
+            try {
+                val view = CharacterView(this).apply {
+                    setState(AgentBus.state.value)
+                }
+                val size = dp(CHARACTER_DP)
+                container.addView(view, LinearLayout.LayoutParams(size, size))
+                characterView = view
+                // If the GL surface never produces a frame, fall back to the text pill.
+                mainHandler.postDelayed({
+                    if (characterView === view && view.frameCount == 0) {
+                        AgentBus.addLog("3D view did not render. Using text pill.")
+                        (view.parent as? ViewGroup)?.removeView(view)
+                        characterView = null
+                    }
+                }, 2500)
+            } catch (e: Exception) {
+                AgentBus.addLog("3D view error: ${e.message}")
+                characterView = null
+            }
+        } else if (settings.character3d) {
+            AgentBus.addLog("OpenGL ES 3 is not available. Using text pill.")
+        }
+
+        val pill = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(14), dp(6), dp(6), dp(6))
@@ -175,8 +218,9 @@ class NimAccessibilityService : AccessibilityService() {
             setPadding(dp(10), 0, dp(10), 0)
             setOnClickListener { AgentBus.stopRequest?.invoke() }
         }
-        container.addView(label)
-        container.addView(stop)
+        pill.addView(label)
+        pill.addView(stop)
+        container.addView(pill)
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -187,7 +231,7 @@ class NimAccessibilityService : AccessibilityService() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.CENTER_HORIZONTAL
-            y = dp(64)
+            y = dp(48)
         }
         try {
             wm.addView(container, params)
@@ -195,6 +239,7 @@ class NimAccessibilityService : AccessibilityService() {
             overlayLabel = label
         } catch (e: Exception) {
             AgentBus.addLog("Overlay error: ${e.message}")
+            characterView = null
         }
     }
 
@@ -202,9 +247,15 @@ class NimAccessibilityService : AccessibilityService() {
         mainHandler.post { overlayLabel?.text = text }
     }
 
+    /** Drives the 3D mascot. Does nothing when the text pill is used. */
+    fun updateCharacter(state: AgentState) {
+        mainHandler.post { characterView?.setState(state) }
+    }
+
     fun hideOverlay() {
         val view = overlay ?: return
         mainHandler.post {
+            characterView = null
             try {
                 getSystemService(WindowManager::class.java)?.removeView(view)
             } catch (_: Exception) {
@@ -225,6 +276,7 @@ class NimAccessibilityService : AccessibilityService() {
     companion object {
         @Volatile
         var instance: NimAccessibilityService? = null
+        private const val CHARACTER_DP = 176
 
         fun isConnected(): Boolean = instance != null
     }
